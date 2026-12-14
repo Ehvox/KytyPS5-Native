@@ -1173,16 +1173,18 @@ void LeaveGame() {
 	SDL_PushEvent(&quit);
 }
 
-// BC-250 local addition: a benchmark entry. KYTY_MENU_BENCHMARK (the title's env file) names a program; the entry
-// shows only when it is set and executable, and not in the benchmark's own session (KYTY_BENCH_SESSION=1, set by
-// that program). Start / Record run "<program> menu replay|record": it checks what it needs and arranges the
-// benchmark to start once this game has closed, and this game to start again after it (exit 0), or prints why not
-// (exit != 0, shown here and the game goes on). Results runs "<program> results N" (format: bench-results.py).
+// The benchmark (tools/kytyps5-native/bench): KYTY_MENU_BENCHMARK, set by kytyps5-run.sh, names its program. The entry
+// shows only when it is set and executable, when the launch wrapper offers a restart, and not in the benchmark's own
+// session (KYTY_BENCH_SESSION=1). Start / Record run "<program> menu replay|record [seconds]": it checks what it
+// needs and leaves a request (exit 0: the game restarts, the wrapper starts the benchmark's session, then the game
+// again), or prints why not (exit != 0: shown here, the game goes on). Results runs "<program> results N" (format:
+// bench-results.py), Clear all results "<program> clear".
 const char* BenchmarkProgram() {
     static const char* const program = [] {
         const char* p       = std::getenv("KYTY_MENU_BENCHMARK");
         const char* session = std::getenv("KYTY_BENCH_SESSION");
-        if (p == nullptr || p[0] == '\0' || access(p, X_OK) != 0 || (session != nullptr && std::string(session) == "1")) {
+        if (p == nullptr || p[0] == '\0' || access(p, X_OK) != 0 || RestartExitCode() == 0 ||
+            (session != nullptr && std::string(session) == "1")) {
             return static_cast<const char*>(nullptr);
         }
         return p;
@@ -1264,7 +1266,7 @@ ProgramOutput RunProgram(const std::string& path, const std::vector<std::string>
     return result;
 }
 
-// Off the window thread: the program's check takes a moment. On success the game leaves as from Exit game.
+// Off the window thread: the program's check takes a moment. On success the game leaves as from Restart game.
 void StartBenchmark(int item) {
     const char* program = BenchmarkProgram();
     if (program == nullptr || g_bench_starting.exchange(true)) {
@@ -1282,7 +1284,7 @@ void StartBenchmark(int item) {
         if (out.ok) {
             std::fprintf(stderr, "game menu: benchmark %s requested (%s): %s\n", mode.c_str(), path.c_str(), out.text.c_str());
             SetState({});
-            MarkUserExit();
+            MarkUserRestart();
             LeaveGame();
             return; // g_bench_starting stays set: the game is leaving
         }
@@ -1418,13 +1420,13 @@ void StepBenchResults(int left_right) {
 const char* BenchHelp(int item) {
     switch (item) {
         case BenchStart:
-            return "Closes the game (progress it has not saved is lost) and replays the recorded route in a save of its "
-                   "own, measuring it. Then this game starts again from your save, which the benchmark never touches.";
+            return "Restarts the game (progress it has not saved is lost) and replays the recorded route in a save of "
+                   "its own, measuring it. Then the game starts again from your save, which the benchmark never touches.";
         case BenchRecord:
-            return "Left / Right: how long. Closes the game and starts it in the benchmark's own save, from a copy of your "
+            return "Left / Right: how long. Restarts the game in the benchmark's own save, from a copy of your "
                    "last save. Stand where the route starts and press R3 + D-pad down, stay still: a car comes. Get in; "
                    "recording starts once you are seated (red dot top right) and stops after the chosen time "
-                   "(R3 + D-pad down ends it sooner). Then this game starts again. The replay drives exactly this path.";
+                   "(R3 + D-pad down ends it sooner). Then the game starts again. The replay drives exactly this path.";
         case BenchResults: return "Measurements of the finished runs, newest first, each compared with the run before it on the same route.";
         default: return "Back to the menu.";
     }

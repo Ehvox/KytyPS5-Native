@@ -23,9 +23,9 @@ bool ProcessGameMenuInput(const SDL_Event& event);
 // Present thread, between ImGui::NewFrame() and ImGui::Render().
 void DrawGameMenu(vk::Extent2D extent);
 
-// BC-250 local addition: the benchmark's recording indicator (KYTY_BENCH_INDICATOR names the benchmark module's state
-// file; set only in the benchmark's recording sessions). A dot top right: red while recording, amber while getting
-// ready. Visible means Kyty draws over the game (the frame goes through its Vulkan copy), hence not in measured runs.
+// The benchmark's indicator (KYTY_BENCH_INDICATOR names the benchmark module's state file; set in the benchmark's
+// sessions only): a dot and a word top right, REC (red) while recording, REPLAY (green) while replaying, READY or
+// PAUSED (amber) while getting ready or waiting for the player to be back in the car.
 [[nodiscard]] bool BenchIndicatorVisible() noexcept;
 void               DrawBenchIndicator(vk::Extent2D extent);
 
