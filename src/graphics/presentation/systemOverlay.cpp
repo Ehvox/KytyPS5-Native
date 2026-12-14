@@ -765,7 +765,7 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
-	            cursor.enabled || GameMenuOpen(),
+	            cursor.enabled || GameMenuOpen() || BenchIndicatorVisible(),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
 	            PerformanceOverlayRevision() + GameMenuRevision()};
@@ -1882,7 +1882,7 @@ struct SystemOverlay::Impl {
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
 		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen() &&
-		    !GameMenuWantsFrame()) {
+		    !GameMenuWantsFrame() && !BenchIndicatorVisible()) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1924,6 +1924,7 @@ struct SystemOverlay::Impl {
 		}
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
+		DrawBenchIndicator(frame_extent);
 		DrawGameMenu(frame_extent);
 		ImGui::Render();
 		extent = frame_extent;
