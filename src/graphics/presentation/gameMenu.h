@@ -23,6 +23,12 @@ bool ProcessGameMenuInput(const SDL_Event& event);
 // Present thread, between ImGui::NewFrame() and ImGui::Render().
 void DrawGameMenu(vk::Extent2D extent);
 
+// BC-250 local addition: the benchmark's recording indicator (KYTY_BENCH_INDICATOR names the benchmark module's state
+// file; set only in the benchmark's recording sessions). A dot top right: red while recording, amber while getting
+// ready. Visible means Kyty draws over the game (the frame goes through its Vulkan copy), hence not in measured runs.
+[[nodiscard]] bool BenchIndicatorVisible() noexcept;
+void               DrawBenchIndicator(vk::Extent2D extent);
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMEMENU_H_
