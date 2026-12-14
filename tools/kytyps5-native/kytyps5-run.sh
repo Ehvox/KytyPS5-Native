@@ -137,6 +137,15 @@ else
 fi
 TITLE=$(printf '%s' "$PARAM" | grep -o '"titleId" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
 TITLE=${TITLE:-$(basename "$GAME" .zar)}
+# The benchmark (bench/kyty-bench.sh, GTA VI only): the Home menu's Benchmark page leaves a request and restarts the
+# game; this start is then the benchmark's session, in a data folder of its own (XDG_DATA_HOME, set here before the
+# folders below), with the Vice Suite loader. At its end (below) the game starts again as it was. KYTY_MENU_BENCHMARK
+# shows the menu page (the env file may set it empty to hide it).
+BENCH=$HERE/bench/kyty-bench.sh
+if [ -x "$BENCH" ] && [ "$TITLE" = PPSA38500 ]; then
+	bench_env=$("$BENCH" session-env "$TITLE") && eval "$bench_env"
+	[ -n "${KYTY_BENCH_SESSION:-}" ] || export KYTY_MENU_BENCHMARK=$BENCH
+fi
 CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/KytyPS5-Native
 SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Native
 mkdir -p "$SHARE/data" "$SHARE/logs"
@@ -1131,6 +1140,12 @@ oom_adj() {
 	exit $rc # this block runs in a subshell: its status is Kyty's (wait below)
 } >> "$LOG" 2>&1 &
 EMUPID=$!
+# The benchmark's session: its watcher measures, and ends the game when the route is done.
+BENCH_WATCH=
+if [ -n "${KYTY_BENCH_SESSION:-}" ]; then
+	"$BENCH" watch "$GAME" >> "$LOG" 2>&1 &
+	BENCH_WATCH=$!
+fi
 # The exit video starts as soon as the user leaves from the menu, while the game shuts down.
 ( while :; do
 	[ -e "$MARKER" ] && { play_video "$CONFIG/exit.webm"; rm -f "$MARKER"; break; }
@@ -1147,6 +1162,13 @@ done
 wait $EMUPID
 EMU_STATUS=$?
 wait $WATCH
+# The benchmark's session ended (route done, the game left or stopped): its results, then the game starts again as it
+# was (a restart; with a new request, when the game stopped while loading, the benchmark once more).
+if [ -n "${KYTY_BENCH_SESSION:-}" ]; then
+	[ -n "$BENCH_WATCH" ] && { kill -TERM "$BENCH_WATCH" 2>/dev/null; wait "$BENCH_WATCH"; }
+	"$BENCH" finish "$EMU_STATUS" >> "$LOG" 2>&1
+	EMU_STATUS=$RESTART_STATUS
+fi
 keep_flips
 # Restart game from the Home menu (see the top): once more as started, unless 3 restarts happened in the last 60 s.
 # KYTYPS5_RESTARTS holds their times (epoch seconds, the last 60 s only). Any other status (Exit game's 0, a crash, a

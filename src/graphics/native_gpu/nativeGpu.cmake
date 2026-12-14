@@ -179,6 +179,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/kytyps5-dxc-vk" DESTINATION .)
 	# Called by it: turns the Decky plugins off while the game runs and back on after.
 	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/kytyps5-decky.py" DESTINATION .)
+	# The benchmark (GTA VI), next to kytyps5-run.sh, which finds it there: the Home menu's Benchmark page.
+	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/kyty-bench.sh" DESTINATION bench)
+	install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/bench-report.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/bench-results.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/watch-system.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/watch-threads.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/README.md" DESTINATION bench)
+	# Vice Suite (CC BY-NC-SA 4.0, see its README): the module the benchmark drives the game with, and its loader.
+	install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/vice_suite.elf"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/LICENSE"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/README.md"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/vice-suite-bench.patch" DESTINATION bench/vice-suite)
+	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/libvs-kyty.so" DESTINATION bench/vice-suite)
 endif()
 
 add_executable(native_gpu_integer_patcher_tests EXCLUDE_FROM_ALL
