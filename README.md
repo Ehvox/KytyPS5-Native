@@ -1,5 +1,12 @@
 # KytyPS5-Native for the BC-250 (`bc250` branch)
 
+> [!NOTE]
+> **This fork adds a benchmark for Grand Theft Auto VI** (version 01.002.001) to MastaG's `bc250` branch, and nothing
+> else: Home menu > **Benchmark** records a drive once, then replays exactly that drive and measures it (frame times,
+> stutters, CPU, GPU, memory, disk), each run compared with the one before. See
+> [tools/kytyps5-native/bench](tools/kytyps5-native/bench/README.md). It uses Vice Suite (CC BY-NC-SA 4.0, credits
+> there). Everything else is MastaG's work, unchanged.
+
 PS5 games on the **AMD BC-250**, the board with the PS5's APU, under Linux. This is MastaG's fork of
 [Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native) with
 [dmorazasanchez's beta](https://github.com/dmorazasanchez/KytyPS5-Native-beta) (upscalers, frame generation) and
