@@ -146,6 +146,9 @@ session-env)
 		echo "shockwaves=2"
 		echo "guide=1"                  # replay: the car is put back on the recorded path every frame
 		echo "knock_m=1.5"              # a push of more than 1.5 m in one frame counts as a collision
+		# Testing the mechanism without a player: $BH/test.cfg (e.g. test_input=1 and autostart_s=5: Vice Suite drives
+		# a made-up route and starts the recording by itself). Its lines win, being read last.
+		[ -f "$BH/test.cfg" ] && grep -E '^[a-z_]+=[0-9.]+$' "$BH/test.cfg"
 	} > "$VSDATA/bench.cfg"
 	cp "$VSDATA/bench.cfg" "$RUN/"
 	log_size=$(stat -c %s "$SHARE/logs/$TITLE.log" 2>/dev/null || echo 0)

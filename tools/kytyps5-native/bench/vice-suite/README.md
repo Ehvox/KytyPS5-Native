@@ -22,7 +22,7 @@ commercial use, changes shared under the same licence. Offline story mode only.
 sha256:
 
 ```
-822c2b49c9b29066ba33aa192502cb341010547007d5c27522457e2cb5b55473  vice_suite.elf
+93ee2ee7867cf2edd2929220394e4757fea10ed9357959b8c017e57dee3296a2  vice_suite.elf
 52344a3e2840f46c0f51ae78572e814dddeec075323f9cef67000908938003e7  libvs-kyty.so
 ```
 
@@ -31,7 +31,7 @@ sha256:
 - `src/game/Bench.cpp`, `Bench.h` (new) and three hooks (`main.cpp`, `core/Input.cpp`, `game/EngineCore.cpp`): the
   benchmark. Recording stores the pad and the car's path (a pose every 25 ms); the replay drives the same path, the car
   put back on it every frame, and counts collisions. Thrown out of the car: the recording pauses until you are seated
-  again; the replay puts you back. The other vehicles within 60 m are counted once a second (`cars_60m` in the track,
+  again; the replay puts you back. The other vehicles within 60 m (moving or parked) are counted once a second (`cars_60m` in the track,
   `traffic_avg` / `traffic_max` at the end), so runs with more or less traffic can be told apart. Its files are in the session's `ViceSuite` folder (`bench.cfg`, `bench-state`,
   `bench-record.bin`, `bench-track.csv`, `bench-done`).
 - `kyty/vs-preload.c`: reads of the game's memory that fail instead of crashing (a read in a range Kyty had reserved

@@ -1,7 +1,7 @@
 From 04712101c59b765fac4c47d707bc580007987345 Mon Sep 17 00:00:00 2001
 From: Ehvox <98849938+Ehvox@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 21:21:31 +0100
-Subject: [PATCH 1/4] bench v2 (13/12): drive replay, F10 menu, loader fix
+Subject: [PATCH 1/5] bench v2 (13/12): drive replay, F10 menu, loader fix
 
 ---
  kyty/vs-preload.c       |  50 +++-
@@ -816,7 +816,7 @@ index 743cf8b..ff778f0 100644
 From 333d568fefe106868bd395cb703ce47373dcddd1 Mon Sep 17 00:00:00 2001
 From: Ehvox <98849938+Ehvox@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 22:19:24 +0100
-Subject: [PATCH 2/4] bench v3 (13/12): guided replay, record pause, test exit,
+Subject: [PATCH 2/5] bench v3 (13/12): guided replay, record pause, test exit,
  1 s trace
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -1467,7 +1467,7 @@ index c86060b..b975430 100644
 From a1fb4ec70c36fa0deeb1303901ada43cc8747cb3 Mon Sep 17 00:00:00 2001
 From: Ehvox <98849938+Ehvox@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 13:53:37 +0100
-Subject: [PATCH 3/4] kyty: the safe-read comment in English
+Subject: [PATCH 3/5] kyty: the safe-read comment in English
 
 ---
  kyty/vs-preload.c | 9 ++++-----
@@ -1500,7 +1500,7 @@ index 064d276..1581efb 100644
 From 8c8f76335f32ae1257ce6238a68746e06c128c43 Mon Sep 17 00:00:00 2001
 From: Ehvox <98849938+Ehvox@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 08:36:10 +0100
-Subject: [PATCH 4/4] bench: traffic within 60 m counted once a second (track
+Subject: [PATCH 4/5] bench: traffic within 60 m counted once a second (track
  column cars_60m, traffic_avg / traffic_max in bench-done)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -1573,6 +1573,45 @@ index b975430..ce53b4e 100644
  		s_devMax = s_devMaxCp = 0.0f;
  		s_knocked = false;
  		s_leftWithRoute = false;
+-- 
+2.55.0
+
+
+From 50aa5de14712e18dbb9a0e9974309d2bc4a0495d Mon Sep 17 00:00:00 2001
+From: Ehvox <98849938+Ehvox@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:09:32 +0100
+Subject: [PATCH 5/5] bench: traffic count up to 256 vehicles (64 was reached
+ downtown, parked cars count too)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/game/Bench.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/game/Bench.cpp b/src/game/Bench.cpp
+index ce53b4e..c8397d5 100644
+--- a/src/game/Bench.cpp
++++ b/src/game/Bench.cpp
+@@ -105,7 +105,7 @@ bool s_guided = false;
+ // game moved it from the route between two frames, and getting back in after a crash threw the player out (the
+ // route clock stops meanwhile)
+ uint32_t s_carHandle = 0, s_knocks = 0, s_reboards = 0, s_pauseT = 0, s_reboardTries = 0;
+-// traffic: other vehicles within 60 m of the player (or the car), counted with each track line (once a second); its
++// traffic: other vehicles (moving or parked) within 60 m of the player (or the car), counted with each track line (once a second); its
+ // average and peak tell runs with more or fewer cars apart (the game spawns traffic differently each time)
+ uint32_t s_trafficSum = 0, s_trafficN = 0, s_trafficMax = 0;
+ constexpr float kTrafficM = 60.0f;
+@@ -226,8 +226,8 @@ void TrackLine(uint64_t now, uint8_t* ped, uint8_t* veh)
+ 	float x, y, z;
+ 	GetEntityWorldPos(tgt, &x, &y, &z);
+ 	const VelTracker& vt = (tgt == veh) ? g_vehVel : g_pedVel;
+-	VehEntry near[64];
+-	const uint32_t cars = (uint32_t)CollectNearbyVehicles(tgt, veh, kTrafficM * kTrafficM, near, 64);
++	static VehEntry near[256];  // (64 was reached downtown: parked cars count too)
++	const uint32_t cars = (uint32_t)CollectNearbyVehicles(tgt, veh, kTrafficM * kTrafficM, near, 256);
+ 	s_trafficSum += cars;
+ 	s_trafficN++;
+ 	if (cars > s_trafficMax) s_trafficMax = cars;
 -- 
 2.55.0
 
