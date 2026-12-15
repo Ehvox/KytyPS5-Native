@@ -2208,10 +2208,11 @@ std::shared_ptr<const LibNpTrophy2::TrophyList> V2TrophiesNow() {
 	return cached;
 }
 
-enum class V2Main : uint8_t { Resume, Overlay, Settings, Trophies, Restart, Exit };
+enum class V2Main : uint8_t { Resume, Overlay, Settings, Trophies, Benchmark, Restart, Exit };
 std::vector<V2Main> V2MainRows() {
 	std::vector<V2Main> m {V2Main::Resume, V2Main::Overlay, V2Main::Settings};
 	if (V2TrophiesNow()) m.push_back(V2Main::Trophies);
+	if (BenchmarkProgram() != nullptr) m.push_back(V2Main::Benchmark); // BC-250: KYTY_MENU_BENCHMARK names the program
 	if (RestartExitCode() != 0) m.push_back(V2Main::Restart);
 	m.push_back(V2Main::Exit);
 	return m;
@@ -2860,6 +2861,75 @@ void V2SystemRows(V2Page& p) {
 	}
 }
 
+// ---- BC-250: the Benchmark page and its results (KYTY_MENU_BENCHMARK) ----
+void V2BenchmarkRows(V2Page& p) {
+	p.title             = "Benchmark";
+	const int starting  = g_bench_starting.load() ? g_bench_starting_item.load() : -1;
+	V2Row start;
+	start.label         = starting == BenchStart ? "Starting..." : "Start benchmark";
+	start.desc          = BenchHelp(BenchStart);
+	start.activate      = [] { StartBenchmark(BenchStart); };
+	p.rows.push_back(std::move(start));
+	V2Row record;
+	const int choice    = g_bench_record_choice.load();
+	const int last      = static_cast<int>(kRecordMinutes.size()) - 1;
+	record.label        = starting == BenchRecord ? "Starting..." : "Record benchmark";
+	record.value        = RecordChoiceLabel();
+	record.can_left     = choice > 0;
+	record.can_right    = choice < last;
+	record.desc         = BenchHelp(BenchRecord);
+	record.step         = [last](int step) { g_bench_record_choice.store(std::clamp(g_bench_record_choice.load() + step, 0, last)); };
+	record.activate     = [] { StartBenchmark(BenchRecord); };
+	p.rows.push_back(std::move(record));
+	V2Row results;
+	results.label       = "Results";
+	results.submenu     = true;
+	results.desc        = BenchHelp(BenchResults);
+	results.activate    = [] {
+		LoadBenchResults(0);
+		SetState({Page::BenchmarkResults, 0});
+	};
+	p.rows.push_back(std::move(results));
+	if (const auto message = BenchMessage(); !message.empty()) p.warn.push_back(message);
+}
+
+// The results page: the run's lines are drawn as a table by DrawV2BenchResults; the rows are the run picker and Clear.
+void V2BenchResultsRows(V2Page& p) {
+	BenchResultsView view;
+	{
+		std::scoped_lock lock(g_mutex);
+		view = g_bench_results;
+	}
+	p.title = "Benchmark results";
+	if (!view.title.empty()) p.header.push_back(view.title);
+	for (const auto& note: view.notes) p.header.push_back(note);
+	if (view.loading && view.lines.empty()) p.header.emplace_back("Loading...");
+	if (!view.error.empty()) p.warn.push_back(view.error);
+	V2Row run;
+	run.label     = "Run";
+	run.value     = view.count > 0 ? std::to_string(view.index + 1) + " / " + std::to_string(view.count) + (view.loading ? "  ..." : "")
+	                               : std::string("none");
+	run.can_left  = view.index + 1 < view.count; // Left: older (1 = the newest)
+	run.can_right = view.index > 0;
+	run.desc      = "Left: an older run. Right: a newer one. Each is compared with the run before it on the same route.";
+	run.step      = [](int step) { StepBenchResults(step); };
+	p.rows.push_back(std::move(run));
+	V2Row clear;
+	clear.label    = "Clear all results";
+	clear.value    = g_bench_clear_armed.load() ? "press again" : "";
+	clear.desc     = "Moves every run to the bin (nothing is deleted; the route is kept). Cross twice.";
+	clear.activate = [] {
+		if (g_bench_clear_armed.load()) {
+			ClearBenchResults();
+		} else if (!g_bench_clearing.load()) {
+			g_bench_clear_armed.store(true);
+			SetBenchClearMessage("Press Cross again to move every run to the bin (nothing is deleted; the route is kept).");
+		}
+	};
+	p.rows.push_back(std::move(clear));
+	if (const auto message = BenchClearMessage(); !message.empty()) p.warn.push_back(message);
+}
+
 V2Page V2Build(const MenuState& state) {
 	V2Page p;
 	switch (state.page) {
@@ -2899,6 +2969,15 @@ V2Page V2Build(const MenuState& state) {
 					r.value      = t ? std::to_string(t->earned) + " / " + std::to_string(t->total) : std::string();
 					r.desc       = t ? "This game's trophies and your progress: " + std::to_string(t->percent) + " % complete." : std::string();
 					r.activate   = [] { SetState({Page::Trophies, 0}); };
+				} else if (m == V2Main::Benchmark) {
+					r.label    = "Benchmark";
+					r.submenu  = true;
+					r.value    = "own save";
+					r.desc     = "Replay or record a route in a save of its own, and the results of the finished runs.";
+					r.activate = [] {
+						if (!g_bench_starting.load()) SetBenchMessage("");
+						SetState({Page::ConfirmBenchmark, BenchStart});
+					};
 				} else if (m == V2Main::Restart) {
 					const int n = NextStartChanges();
 					r.label     = "Restart game";
@@ -2968,6 +3047,8 @@ V2Page V2Build(const MenuState& state) {
 			break;
 		}
 		case Page::Trophies: V2TrophyRows(p); break;
+		case Page::ConfirmBenchmark: V2BenchmarkRows(p); break;
+		case Page::BenchmarkResults: V2BenchResultsRows(p); break;
 		case Page::DeckyAsk: {
 			namespace DB     = DeckyBundle;
 			const DB::Status s = DB::Get();
@@ -3091,6 +3172,11 @@ void V2Back(const MenuState& state) {
 		case Page::DeckyAsk: SetState(V2SettingsState(static_cast<int>(V2Tab::System))); break;
 		case Page::ConfirmExit: SetState(V2MainState(V2Main::Exit)); break;
 		case Page::ConfirmRestart: SetState(V2MainState(V2Main::Restart)); break;
+		case Page::ConfirmBenchmark: SetState(V2MainState(V2Main::Benchmark)); break;
+		case Page::BenchmarkResults:
+			if (g_bench_clear_armed.exchange(false)) SetBenchClearMessage("");
+			SetState({Page::ConfirmBenchmark, BenchResults});
+			break;
 		case Page::ConfirmKeep: KeepResolve(false); break;
 		case Page::ConfirmLeave: SetState(g_leave_back); break;
 		default: SetState({}); break;
@@ -3164,6 +3250,7 @@ bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat
 	}
 	if (up_down != 0) {
 		if (repeat && (sel + up_down < 0 || sel + up_down >= n)) return true; // a held direction stops at the ends
+		if (state.page == Page::BenchmarkResults && g_bench_clear_armed.exchange(false)) SetBenchClearMessage("");
 		state.selected = (sel + up_down + n) % n;
 		if (state.page == Page::Settings) {
 			g_v2_tab                 = static_cast<int>(V2TabOf(state));
@@ -3405,7 +3492,10 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	// at 4K; one third cut most labels and values short) inside the central 90 %.
 	const float  f_body = 56.0f * s, f_head = 72.0f * s, f_desc = 48.0f * s, f_small = 40.0f * s;
 	const float  x0 = display.x * 0.05f, y0 = display.y * 0.05f;
-	const float  w = std::min(std::max(display.x * 0.40f, 1536.0f * s), display.x * 0.90f), h = display.y * 0.90f;
+	// (BC-250: the benchmark results' two-column table takes the whole central 90 %.)
+	const float  w = state.page == Page::BenchmarkResults ? display.x * 0.90f
+	                                                      : std::min(std::max(display.x * 0.40f, 1536.0f * s), display.x * 0.90f);
+	const float  h = display.y * 0.90f;
 	const float  pad = 52.0f * s;
 	const ImU32  c_text = IM_COL32(236, 238, 244, 255), c_grey = IM_COL32(160, 166, 180, 255), c_dim = IM_COL32(110, 114, 126, 255);
 	const ImU32  c_value = IM_COL32(170, 205, 255, 255), c_amber = IM_COL32(255, 184, 72, 255), c_accent = IM_COL32(120, 170, 255, 255);
@@ -3596,6 +3686,42 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 			px += V2TextSize(font, size, pr.label.c_str()).x + gap;
 		}
 	};
+
+	// BC-250: the benchmark run's measurements, two columns (label, value, the difference with the run compared with),
+	// between the header and the rows.
+	if (state.page == Page::BenchmarkResults) {
+		BenchResultsView view;
+		{
+			std::scoped_lock lock(g_mutex);
+			view = g_bench_results;
+		}
+		const float line_h  = f_small * 1.18f;
+		const float gap     = 72.0f * s;
+		const float col_w   = (inner - gap) * 0.5f;
+		const float delta_w = V2TextSize(font, f_small, "+10.6 fps").x + 24.0f * s;
+		float       y_of[2] = {0.0f, 0.0f};
+		for (const auto& l: view.lines) {
+			const int   c  = std::clamp(l.column, 0, 1);
+			const float x  = left + static_cast<float>(c) * (col_w + gap);
+			float&      yy = y_of[c];
+			if (l.section) {
+				yy += yy > 0.0f ? line_h * 0.4f : 0.0f;
+				draw->AddText(font, f_small, {x, y + yy}, c_accent, l.label.c_str());
+				yy += line_h;
+				continue;
+			}
+			const std::string label = V2Fit(font, f_small, l.label, col_w * 0.55f);
+			draw->AddText(font, f_small, {x + 16.0f * s, y + yy}, c_grey, label.c_str());
+			const float vw = V2TextSize(font, f_small, l.value.c_str()).x;
+			draw->AddText(font, f_small, {x + col_w - delta_w - vw, y + yy}, c_text, l.value.c_str());
+			if (!l.delta.empty()) {
+				const ImU32 dc = l.flag == 'g' ? IM_COL32(120, 220, 140, 255) : l.flag == 'b' ? IM_COL32(255, 140, 120, 255) : c_dim;
+				draw->AddText(font, f_small, {x + col_w - V2TextSize(font, f_small, l.delta.c_str()).x, y + yy}, dc, l.delta.c_str());
+			}
+			yy += line_h;
+		}
+		y += std::max(y_of[0], y_of[1]) + 16.0f * s;
+	}
 
 	// Fixed areas from the bottom: button bar, description (4 lines), status lines.
 	const float bar_h    = f_small + 24.0f * s;
