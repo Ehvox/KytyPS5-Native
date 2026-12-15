@@ -3702,7 +3702,9 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		const float line_h  = f_small * 1.18f;
 		const float gap     = 72.0f * s;
 		const float col_w   = (inner - gap) * 0.5f;
-		const float delta_w = V2TextSize(font, f_small, "+10.6 fps").x + 24.0f * s;
+		float       delta_w = V2TextSize(font, f_small, "+10.6 fps").x; // the widest difference shown, then a gap
+		for (const auto& l: view.lines) delta_w = std::max(delta_w, V2TextSize(font, f_small, l.delta.c_str()).x);
+		delta_w += 40.0f * s;
 		float       y_of[2] = {0.0f, 0.0f};
 		for (const auto& l: view.lines) {
 			const int   c  = std::clamp(l.column, 0, 1);
