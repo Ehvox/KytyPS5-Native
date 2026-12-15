@@ -2868,7 +2868,7 @@ void V2BenchmarkRows(V2Page& p) {
 	V2Row start;
 	start.label         = starting == BenchStart ? "Starting..." : "Start benchmark";
 	start.desc          = "Restarts the game and replays the recorded route in the benchmark's own save, measuring it. Then the game "
-	                      "starts again from your save, which is never written.";
+	                      "starts again from your save, which the benchmark never writes.";
 	start.activate      = [] { StartBenchmark(BenchStart); };
 	p.rows.push_back(std::move(start));
 	V2Row record;
