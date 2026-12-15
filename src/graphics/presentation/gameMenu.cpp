@@ -2867,17 +2867,19 @@ void V2BenchmarkRows(V2Page& p) {
 	const int starting  = g_bench_starting.load() ? g_bench_starting_item.load() : -1;
 	V2Row start;
 	start.label         = starting == BenchStart ? "Starting..." : "Start benchmark";
-	start.desc          = BenchHelp(BenchStart);
+	start.desc          = "Restarts the game and replays the recorded route in the benchmark's own save, measuring it. Then the game "
+	                      "starts again from your save, which the benchmark never writes.";
 	start.activate      = [] { StartBenchmark(BenchStart); };
 	p.rows.push_back(std::move(start));
 	V2Row record;
 	const int choice    = g_bench_record_choice.load();
 	const int last      = static_cast<int>(kRecordMinutes.size()) - 1;
 	record.label        = starting == BenchRecord ? "Starting..." : "Record benchmark";
-	record.value        = RecordChoiceLabel();
+	record.value        = std::to_string(kRecordMinutes[static_cast<size_t>(std::clamp(choice, 0, last))]) + " min"; // (arrows: the row's)
 	record.can_left     = choice > 0;
 	record.can_right    = choice < last;
-	record.desc         = BenchHelp(BenchRecord);
+	record.desc         = "Left / Right: how long. The game restarts in a copy of your save: walk to the start, press R3 + D-pad "
+	                      "down, get in the car that comes. Recording starts once you are seated (red dot).";
 	record.step         = [last](int step) { g_bench_record_choice.store(std::clamp(g_bench_record_choice.load() + step, 0, last)); };
 	record.activate     = [] { StartBenchmark(BenchRecord); };
 	p.rows.push_back(std::move(record));
@@ -2901,23 +2903,20 @@ void V2BenchResultsRows(V2Page& p) {
 		view = g_bench_results;
 	}
 	p.title = "Benchmark results";
-	if (!view.title.empty()) p.header.push_back(view.title);
+	// Left / Right anywhere on the page pick the run (V2Navigate); the only row is Clear, so the table keeps its room.
+	if (view.count > 0) {
+		p.header.push_back("Run " + std::to_string(view.index + 1) + " of " + std::to_string(view.count) +
+		                   (view.title.empty() ? std::string() : "  \xc2\xb7  " + view.title) +
+		                   (view.count > 1 ? "    Left: older  \xc2\xb7  Right: newer" : "") + (view.loading ? "    loading..." : ""));
+	}
 	for (const auto& note: view.notes) p.header.push_back(note);
 	if (view.loading && view.lines.empty()) p.header.emplace_back("Loading...");
 	if (!view.error.empty()) p.warn.push_back(view.error);
-	V2Row run;
-	run.label     = "Run";
-	run.value     = view.count > 0 ? std::to_string(view.index + 1) + " / " + std::to_string(view.count) + (view.loading ? "  ..." : "")
-	                               : std::string("none");
-	run.can_left  = view.index + 1 < view.count; // Left: older (1 = the newest)
-	run.can_right = view.index > 0;
-	run.desc      = "Left: an older run. Right: a newer one. Each is compared with the run before it on the same route.";
-	run.step      = [](int step) { StepBenchResults(step); };
-	p.rows.push_back(std::move(run));
 	V2Row clear;
 	clear.label    = "Clear all results";
 	clear.value    = g_bench_clear_armed.load() ? "press again" : "";
-	clear.desc     = "Moves every run to the bin (nothing is deleted; the route is kept). Cross twice.";
+	clear.desc     = "Each run is compared with the run before it on the same route. Clear: every run goes to the bin (nothing "
+	                 "is deleted; the route is kept), Cross twice.";
 	clear.activate = [] {
 		if (g_bench_clear_armed.load()) {
 			ClearBenchResults();
@@ -3260,6 +3259,11 @@ bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat
 		return true;
 	}
 	V2Row& r = p.rows[static_cast<size_t>(sel)];
+	if (left_right != 0 && state.page == Page::BenchmarkResults) { // BC-250: the run, from anywhere on the page
+		StepBenchResults(left_right);
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return true;
+	}
 	if (left_right != 0) {
 		if (r.enabled && r.step && (left_right < 0 ? r.can_left : r.can_right)) r.step(left_right);
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -3698,7 +3702,9 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 		const float line_h  = f_small * 1.18f;
 		const float gap     = 72.0f * s;
 		const float col_w   = (inner - gap) * 0.5f;
-		const float delta_w = V2TextSize(font, f_small, "+10.6 fps").x + 24.0f * s;
+		float       delta_w = V2TextSize(font, f_small, "+10.6 fps").x; // the widest difference shown, then a gap
+		for (const auto& l: view.lines) delta_w = std::max(delta_w, V2TextSize(font, f_small, l.delta.c_str()).x);
+		delta_w += 40.0f * s;
 		float       y_of[2] = {0.0f, 0.0f};
 		for (const auto& l: view.lines) {
 			const int   c  = std::clamp(l.column, 0, 1);

@@ -18,11 +18,28 @@ In the game, open the Home menu (PS button, or F10) and choose **Benchmark**:
   Then the game restarts as you left it.
 - **Results**. The finished runs, newest first (Left / Right: older / newer), each compared with the run before it on
   the same route: frame rate, 1% low, frame times, stutters, GPU time per frame, power, temperature, Kyty's CPU use,
-  memory, disk reads. Settings that differ between the two runs (Kyty version, graphics settings, `KYTY_*` variables)
-  are listed. **Clear all results** moves the runs to a bin folder; nothing is deleted and the route is kept.
+  memory, disk reads, and the traffic around the route (vehicles within 60 m). Settings that differ between the two
+  runs (Kyty version, graphics settings, `KYTY_*` variables) are listed. **Clear all results** (Cross twice) moves the
+  runs to a bin folder; nothing is deleted and the route is kept.
 
-Each player records their own route; none is shipped. Your own save is only read (when recording), never written:
-the benchmark plays in its own data folder.
+Each player records their own route; none is shipped. The benchmark only reads your save (to copy it when recording)
+and never writes it: it plays in its own data folder. The game itself still rewrites a few small files of your save
+each time it starts normally, as it always does.
+
+## Screenshots
+
+From a short test of the mechanism on a BC-250 (a 1-minute route, two replays), not a real benchmark route.
+
+| | |
+|---|---|
+| ![Home menu](screenshots/1-menu.jpg) Home menu (PS button or F10) | ![Benchmark page](screenshots/2-benchmark-page.jpg) The Benchmark page |
+| ![Record length](screenshots/3-record-length.jpg) Record: Left / Right sets the length | ![Recording](screenshots/4-recording.jpg) Recording (**REC**, top right) |
+| ![Replay](screenshots/5-replay.jpg) Replay (**REPLAY**): the same drive, by itself | |
+
+![Results](screenshots/6-results-compared.jpg)
+
+Results: a replay compared with the one before it (green better, red worse). Here the two runs differ by the Kyty
+build, listed above the table; the traffic changed because the count was capped at 64 vehicles in the older run.
 
 ## Where things are
 
@@ -35,6 +52,7 @@ the benchmark plays in its own data folder.
 | `results.tsv` | one line per run |
 | `sandbox/` | the benchmark's data folder (its save, its logs) |
 | `menu.log` | what was asked and what happened |
+| `test.cfg` | optional, for testing the mechanism without a player: `test_input=1` and `autostart_s=5` make Vice Suite drive a made-up route and start the recording by itself |
 
 From a terminal: `<Kyty>/bench/kyty-bench.sh status`, `results [n]`, `clear`.
 

@@ -7,6 +7,8 @@
 > [tools/kytyps5-native/bench](tools/kytyps5-native/bench/README.md). It uses Vice Suite (CC BY-NC-SA 4.0, credits
 > there). Everything else is MastaG's work, unchanged.
 >
+> [![Benchmark results](tools/kytyps5-native/bench/screenshots/6-results-compared.jpg)](tools/kytyps5-native/bench/README.md#screenshots)
+>
 > What this fork changes, everything else is as in MastaG's `bc250` branch:
 >
 > ```
@@ -26,6 +28,7 @@
 >     ├── bench-results.py                   the menu's Results page
 >     ├── watch-system.py                    GPU, CPU, memory, disk at 10 Hz during a run
 >     ├── watch-threads.py                   Kyty's threads (CPU time, waiting for a CPU) during a run
+>     ├── screenshots/                       for the README
 >     └── vice-suite/                        Vice Suite, CC BY-NC-SA 4.0
 >         ├── README.md                      credits, sha256, how to rebuild
 >         ├── LICENSE
