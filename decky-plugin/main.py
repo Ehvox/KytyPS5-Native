@@ -96,10 +96,14 @@ DMEM_WINMAP_MARK = b"[dmem-winmap] on (mode "
 STATUS_SHM_MARK = b"status shm: flip intervals in "
 # A kyty_emulator that reads KYTY_UPSCALER_FIT (upscaler textures and contexts sized to the job) has this event name.
 UPSCALER_FIT_MARK = b"upscaler_fit_grow"
+HLX_DEFER_FREE_MARK = b"hlx_deferred_free"
+RR_COMPOSITE_MARK = b"the render mode table wrote no render size"
+CINEMATIC_SCALE_MARK = b"would scale it too"
 # Rows of switches newer than a Kyty may be: a log format each brings.
 PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
 STOP_SKIP_KFD_MARK = b"stop: KFD queues left to process exit"
+MENU_LEGACY_MARK = b"game menu: KYTY_MENU_LEGACY=1: "
 RENDER_RES_TIER_RESIZE_MARK = b"render fixed tier: tier 3 resized to"
 RENDER_RES_TIER_OFFERED = (2160, 1872, 1800, 1656, 1440, 1368, 1296, 1080, 720)
 # MastaG's kytyps5-native-git package (pacman, bc250-emulators): the program in /usr/lib/kytyps5-native,
@@ -1772,9 +1776,13 @@ def _flags(tid):
                      "dmem_winmap": _binary_has(_emulator(), DMEM_WINMAP_MARK),
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
                      "upscaler_fit": _binary_has(_emulator(), UPSCALER_FIT_MARK),
+                     "hlx_defer_free": _binary_has(_emulator(), HLX_DEFER_FREE_MARK),
+                     "rr_composite": _binary_has(_emulator(), RR_COMPOSITE_MARK),
+                     "cinematic_scale": _binary_has(_emulator(), CINEMATIC_SCALE_MARK),
                      "present_direct_detile": _binary_has(_emulator(), PRESENT_DIRECT_DETILE_MARK),
                      "vrr_anchor": _binary_has(_emulator(), VRR_ANCHOR_MARK),
                      "stop_skip_kfd": _binary_has(_emulator(), STOP_SKIP_KFD_MARK),
+                     "menu_legacy": _binary_has(_emulator(), MENU_LEGACY_MARK),
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
                      "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK)},

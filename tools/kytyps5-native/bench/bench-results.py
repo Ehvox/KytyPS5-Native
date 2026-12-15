@@ -52,6 +52,8 @@ PAGE = [
     ('  largest push', 'max_push_m', 'm', 'm', -1, 'guided'),
     ('Put back in the car', 'reboards', '', '', -1, 'guided'),
     ('  time paused', 'paused_s', 's', 's', -1, 'guided'),
+    ('Traffic within 60 m, average', 'traffic_avg', 'cars', 'cars', 0, None),
+    ('  peak', 'traffic_max', 'cars', 'cars', 0, None),
     ('Resyncs', 'resyncs', '', '', -1, None),
     ('Car / on-foot mismatches', 'car_foot_mismatches', '', '', -1, 'pad'),
 ]
