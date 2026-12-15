@@ -1,7 +1,7 @@
 From 04712101c59b765fac4c47d707bc580007987345 Mon Sep 17 00:00:00 2001
 From: Ehvox <98849938+Ehvox@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 21:21:31 +0100
-Subject: [PATCH 1/3] bench v2 (13/12): drive replay, F10 menu, loader fix
+Subject: [PATCH 1/4] bench v2 (13/12): drive replay, F10 menu, loader fix
 
 ---
  kyty/vs-preload.c       |  50 +++-
@@ -816,7 +816,7 @@ index 743cf8b..ff778f0 100644
 From 333d568fefe106868bd395cb703ce47373dcddd1 Mon Sep 17 00:00:00 2001
 From: Ehvox <98849938+Ehvox@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 22:19:24 +0100
-Subject: [PATCH 2/3] bench v3 (13/12): guided replay, record pause, test exit,
+Subject: [PATCH 2/4] bench v3 (13/12): guided replay, record pause, test exit,
  1 s trace
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -1467,7 +1467,7 @@ index c86060b..b975430 100644
 From a1fb4ec70c36fa0deeb1303901ada43cc8747cb3 Mon Sep 17 00:00:00 2001
 From: Ehvox <98849938+Ehvox@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 13:53:37 +0100
-Subject: [PATCH 3/3] kyty: the safe-read comment in English
+Subject: [PATCH 3/4] kyty: the safe-read comment in English
 
 ---
  kyty/vs-preload.c | 9 ++++-----
@@ -1493,6 +1493,86 @@ index 064d276..1581efb 100644
  static int readable(uint64_t addr, size_t n)
  {
  	FILE *f = fopen("/proc/self/maps", "re");
+-- 
+2.55.0
+
+
+From 8c8f76335f32ae1257ce6238a68746e06c128c43 Mon Sep 17 00:00:00 2001
+From: Ehvox <98849938+Ehvox@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:36:10 +0100
+Subject: [PATCH 4/4] bench: traffic within 60 m counted once a second (track
+ column cars_60m, traffic_avg / traffic_max in bench-done)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/game/Bench.cpp | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/src/game/Bench.cpp b/src/game/Bench.cpp
+index b975430..ce53b4e 100644
+--- a/src/game/Bench.cpp
++++ b/src/game/Bench.cpp
+@@ -105,6 +105,10 @@ bool s_guided = false;
+ // game moved it from the route between two frames, and getting back in after a crash threw the player out (the
+ // route clock stops meanwhile)
+ uint32_t s_carHandle = 0, s_knocks = 0, s_reboards = 0, s_pauseT = 0, s_reboardTries = 0;
++// traffic: other vehicles within 60 m of the player (or the car), counted with each track line (once a second); its
++// average and peak tell runs with more or fewer cars apart (the game spawns traffic differently each time)
++uint32_t s_trafficSum = 0, s_trafficN = 0, s_trafficMax = 0;
++constexpr float kTrafficM = 60.0f;
+ uint64_t s_pauseAt = 0, s_pausedMs = 0, s_reboardStepAt = 0;
+ float s_devMax = 0.0f, s_devMaxCp = 0.0f;
+ bool s_knocked = false, s_reboard = false, s_leftWithRoute = false, s_breakNext = false;
+@@ -222,10 +226,15 @@ void TrackLine(uint64_t now, uint8_t* ped, uint8_t* veh)
+ 	float x, y, z;
+ 	GetEntityWorldPos(tgt, &x, &y, &z);
+ 	const VelTracker& vt = (tgt == veh) ? g_vehVel : g_pedVel;
++	VehEntry near[64];
++	const uint32_t cars = (uint32_t)CollectNearbyVehicles(tgt, veh, kTrafficM * kTrafficM, near, 64);
++	s_trafficSum += cars;
++	s_trafficN++;
++	if (cars > s_trafficMax) s_trafficMax = cars;
+ 	char a[24], b[24], c[24], d[24];
+-	s_trackLen += (uint32_t)snprintf(s_track + s_trackLen, kTrackBytes - s_trackLen, "%u,%s,%s,%s,%d,%s,%u,%u,%u\n",
++	s_trackLen += (uint32_t)snprintf(s_track + s_trackLen, kTrackBytes - s_trackLen, "%u,%s,%s,%s,%d,%s,%u,%u,%u,%u\n",
+ 		RouteMs(now), F2(a, x), F2(b, y), F2(c, z), tgt == veh ? 1 : 0, F2(d, ApproxSpeedKmh(vt)), s_resyncs, s_knocks,
+-		s_reboards);
++		s_reboards, cars);
+ }
+ 
+ void Finish(uint64_t now, bool ok)
+@@ -251,11 +260,11 @@ void Finish(uint64_t now, bool ok)
+ 			s_nCps, s_nPoses, s_hdr.durationMs);
+ 		Toast("Banc : enregistrement termine", ok ? "le jeu peut etre ferme" : "ECHEC d'ecriture", ok ? Sound::DEACTIVATE : Sound::DENIED);
+ 	}
+-	if (s_track) { static const char kHead[] = "t_ms,x,y,z,in_vehicle,kmh,resyncs,knocks,reboards\n"; WriteFile(BENCH_DIR "/bench-track.csv", kHead, sizeof(kHead) - 1, s_track, s_trackLen); }
+-	char line[256], dev[24];
+-	int n = snprintf(line, sizeof(line), "%s run_ms=%u resyncs=%u mismatches=%u guided=%d knocks=%u maxdev_m=%s reboards=%u paused_ms=%llu\n",
++	if (s_track) { static const char kHead[] = "t_ms,x,y,z,in_vehicle,kmh,resyncs,knocks,reboards,cars_60m\n"; WriteFile(BENCH_DIR "/bench-track.csv", kHead, sizeof(kHead) - 1, s_track, s_trackLen); }
++	char line[320], dev[24], traf[24];
++	int n = snprintf(line, sizeof(line), "%s run_ms=%u resyncs=%u mismatches=%u guided=%d knocks=%u maxdev_m=%s reboards=%u paused_ms=%llu traffic_avg=%s traffic_max=%u\n",
+ 		ok ? "ok" : "failed", RouteMs(now), s_resyncs, s_mismatch, s_guided ? 1 : 0, s_knocks, F2(dev, s_devMax), s_reboards,
+-		(unsigned long long)s_pausedMs);
++		(unsigned long long)s_pausedMs, F2(traf, s_trafficN ? (float)s_trafficSum / (float)s_trafficN : 0.0f), s_trafficMax);
+ 	WriteFile(BENCH_DIR "/bench-done", line, (uint32_t)n);
+ 	SetState(ok ? ST_DONE : ST_FAILED, now);
+ }
+@@ -839,6 +848,7 @@ void Tick(uint8_t* ped, uint8_t* veh, uint64_t now)
+ 				s_carHandle = HandleOf(veh);
+ 				s_reboards = 0;
+ 				s_pausedMs = 0;
++				s_trafficSum = s_trafficN = s_trafficMax = 0;
+ 				RecordPose(now, veh, true, true);  // pose 0 at 0 ms: the car where the drive starts
+ 				SetState(ST_RUN, now);
+ 			} else {
+@@ -890,6 +900,7 @@ void Tick(uint8_t* ped, uint8_t* veh, uint64_t now)
+ 		s_nextCp = 1;
+ 		s_poseIdx = 0;
+ 		s_knocks = s_reboards = 0;
++		s_trafficSum = s_trafficN = s_trafficMax = 0;
+ 		s_devMax = s_devMaxCp = 0.0f;
+ 		s_knocked = false;
+ 		s_leftWithRoute = false;
 -- 
 2.55.0
 

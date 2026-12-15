@@ -99,6 +99,7 @@ if os.path.exists(kp):
 field = lambda name: re.search(name + r'=([\d.]+)', done)
 resync, mism, guided, knocks = field('resyncs'), field('mismatches'), field('guided'), field('knocks')
 maxdev, reboards, paused = field('maxdev_m'), field('reboards'), field('paused_ms')
+traffic, traffic_max = field('traffic_avg'), field('traffic_max')
 
 row = collections.OrderedDict()
 row['run'] = os.path.basename(D.rstrip('/'))
@@ -131,6 +132,8 @@ row['knocks'] = knocks[1] if knocks else ''           # guided: pushes of more t
 row['max_push_m'] = maxdev[1] if maxdev else ''
 row['reboards'] = reboards[1] if reboards else ''     # guided: thrown out, then put back in the car
 row['paused_s'] = f"{int(paused[1]) / 1000:.1f}" if paused else ''
+row['traffic_avg'] = traffic[1] if traffic else ''       # other vehicles within 60 m, counted once a second
+row['traffic_max'] = traffic_max[1] if traffic_max else ''
 row['gpu_busy_pct'] = f"{min(100.0, 100 * gpu_busy_total / 1000 / dur):.1f}" if gpu_busy_total else ''
 row['gpu_ms_frame'] = f"{med(gpu_ms):.1f}" if gpu_ms else ''
 row['translate_ms_frame'] = f"{med(tr_ms):.1f}" if tr_ms else ''
