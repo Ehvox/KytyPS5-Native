@@ -66,6 +66,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cfloat>
 #include <cctype>
 #include <chrono>
@@ -84,6 +85,11 @@
 #include <vector>
 #include <thread>
 #include <pthread.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ; // (the benchmark program: RunProgram)
 
 // "v<version> · <commit> · built <time>" for the Main page (src/buildTime.cpp, linked into kyty_emulator only). This weak
 // default (empty: no line) is what the test programs, which do not link that file, get.
@@ -107,7 +113,9 @@ enum class Page : uint8_t { Closed, Main, Pad, PadMapping, ConfirmExit, ConfirmR
                             MakoProgramAsk,            // menu V2: MAKO FG's own program: its terms, then the download
                             FallbackAsk,               // menu V2: a lasting fallback, set back to what runs (FallbackNoticeTick)
                             HdrAdjust,                 // menu V2: the Adjust HDR page (V2HdrRows)
-                            PadJoin };                 // menu V2: the PS button of a pad without a player (V2PadJoin)
+                            PadJoin,                   // menu V2: the PS button of a pad without a player (V2PadJoin)
+                            Benchmark,                 // the Benchmark page (V2BenchmarkRows)
+                            BenchmarkResults };        // the results of the finished runs (V2BenchResultsRows)
 
 // The In-game tab (loader/graphicsSettings.h): one row per setting, then these.
 enum GraphicsAction : int { GfxApply, GfxSave, GfxRestore, GfxActionCount };
@@ -130,6 +138,8 @@ enum UpscalingItem : int { UpItemRenderMode, UpItemRenderValue, UpItemRenderFloo
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel };
 // The prompt on leaving a page with staged rows.
 enum LeaveItem : int { LeaveApply, LeaveDiscard, LeaveCancel, LeaveItemCount };
+// The Benchmark page.
+enum BenchmarkItem : int { BenchStart, BenchRecord, BenchResults };
 // The Picture tab (post-processing, presentation/postFx.h): the values in PostFx::Value's order.
 enum PictureItem : int { PicSharpen, PicDeband, PicSaturation, PicVibrance, PicContrast, PicGamma, PicBrightness, PicLut };
 static_assert(PicLut == static_cast<int>(PostFx::Value::LutMix) && PicLut + 1 == static_cast<int>(PostFx::Value::Count));
@@ -151,6 +161,33 @@ std::atomic<bool>     g_open {false};
 std::atomic<uint64_t> g_revision {0};
 std::atomic<bool>     g_plan_dirty {false}; // the plan file: write at the next overlay frame (PlanFileTick)
 std::string g_cheat_message;
+std::string       g_bench_message;
+std::atomic<bool> g_bench_starting {false};
+std::atomic<int>  g_bench_starting_item {BenchStart};
+// Record benchmark: how long, chosen with Left / Right on its row (5 min by default).
+constexpr std::array<int, 5> kRecordMinutes {1, 2, 3, 5, 10};
+std::atomic<int>             g_bench_record_choice {3};
+// Results page: Clear all results asks a second press; moving off the row cancels it.
+std::atomic<bool> g_bench_clear_armed {false};
+std::atomic<bool> g_bench_clearing {false};
+std::string       g_bench_clear_message; // g_mutex
+
+// Benchmark results page: what "<program> results N" printed, parsed (g_mutex).
+struct BenchResultLine {
+	bool        section = false;
+	int         column  = 0;
+	std::string label, value, delta;
+	char        flag = 0; // 'g' better, 'b' worse than the run compared with
+};
+struct BenchResultsView {
+	int                          index   = 0; // 0 = the newest run
+	int                          count   = 0;
+	bool                         loading = false;
+	std::string                  title, error;
+	std::vector<std::string>     notes;
+	std::vector<BenchResultLine> lines;
+};
+BenchResultsView g_bench_results;
 
 // Window thread only: Share and Options held, for the combination.
 bool g_back_down  = false;
@@ -1713,6 +1750,237 @@ void LeaveGame() {
 	SDL_PushEvent(&quit);
 }
 
+// The benchmark (tools/kytyps5-native/bench): KYTY_MENU_BENCHMARK, set by kytyps5-run.sh, names its program. The entry
+// shows only when it is set and executable, when the launch wrapper offers a restart, and not in the benchmark's own
+// session (KYTY_BENCH_SESSION=1). Start / Record run "<program> menu replay|record [seconds]": it checks what it
+// needs and leaves a request (exit 0: the game restarts, the wrapper starts the benchmark's session, then the game
+// again), or prints why not (exit != 0: shown here, the game goes on). Results runs "<program> results N" (format:
+// bench-results.py), Clear all results "<program> clear".
+const char* BenchmarkProgram() {
+	static const char* const program = [] {
+		const char* p       = std::getenv("KYTY_MENU_BENCHMARK");
+		const char* session = std::getenv("KYTY_BENCH_SESSION");
+		if (p == nullptr || p[0] == '\0' || access(p, X_OK) != 0 || RestartExitCode() == 0 ||
+			(session != nullptr && std::string(session) == "1")) {
+			return static_cast<const char*>(nullptr);
+		}
+		return p;
+	}();
+	return program;
+}
+
+std::string BenchMessage() {
+	std::scoped_lock lock(g_mutex);
+	return g_bench_message;
+}
+void SetBenchMessage(std::string message) {
+	{
+		std::scoped_lock lock(g_mutex);
+		g_bench_message = std::move(message);
+	}
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+struct ProgramOutput {
+	bool        ok     = false;
+	int         rc     = -1;
+	int         status = 0;
+	std::string text;
+};
+
+// Runs the benchmark program with its output on a pipe (kept up to limit bytes), and waits for it.
+ProgramOutput RunProgram(const std::string& path, const std::vector<std::string>& args, size_t limit) {
+	ProgramOutput result;
+	int           out[2] = {-1, -1};
+	if (pipe(out) != 0) {
+		result.text = "Could not run the benchmark program (pipe).";
+		return result;
+	}
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
+	posix_spawn_file_actions_adddup2(&actions, out[1], STDERR_FILENO);
+	posix_spawn_file_actions_addclose(&actions, out[0]);
+	posix_spawn_file_actions_addclose(&actions, out[1]);
+	std::vector<std::string> strings {path};
+	strings.insert(strings.end(), args.begin(), args.end());
+	std::vector<char*> argv;
+	for (auto& a : strings) {
+		argv.push_back(a.data());
+	}
+	argv.push_back(nullptr);
+	pid_t pid = -1;
+	result.rc = posix_spawn(&pid, path.c_str(), &actions, nullptr, argv.data(), environ);
+	posix_spawn_file_actions_destroy(&actions);
+	close(out[1]);
+	char buf[512];
+	for (;;) {
+		const ssize_t n = read(out[0], buf, sizeof(buf)); // to the end, so the program never blocks on a full pipe
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			break;
+		}
+		if (result.text.size() < limit) {
+			result.text.append(buf, std::min(static_cast<size_t>(n), limit - result.text.size()));
+		}
+	}
+	close(out[0]);
+	result.ok = result.rc == 0 && waitpid(pid, &result.status, 0) == pid && WIFEXITED(result.status) &&
+				WEXITSTATUS(result.status) == 0;
+	while (!result.text.empty() && (result.text.back() == '\n' || result.text.back() == '\r')) {
+		result.text.pop_back();
+	}
+	return result;
+}
+
+// Off the window thread: the program's check takes a moment. On success the game leaves as from Restart game.
+void StartBenchmark(int item) {
+	const char* program = BenchmarkProgram();
+	if (program == nullptr || g_bench_starting.exchange(true)) {
+		return;
+	}
+	g_bench_starting_item.store(item);
+	SetBenchMessage("");
+	std::vector<std::string> args {"menu", item == BenchRecord ? "record" : "replay"};
+	if (item == BenchRecord) {
+		const int choice = std::clamp(g_bench_record_choice.load(), 0, static_cast<int>(kRecordMinutes.size()) - 1);
+		args.push_back(std::to_string(kRecordMinutes[static_cast<size_t>(choice)] * 60));
+	}
+	std::thread([path = std::string(program), mode = args[1], args] {
+		const auto out = RunProgram(path, args, 1024);
+		if (out.ok) {
+			std::fprintf(stderr, "game menu: benchmark %s requested (%s): %s\n", mode.c_str(), path.c_str(), out.text.c_str());
+			SetState({});
+			MarkUserRestart();
+			LeaveGame();
+			return; // g_bench_starting stays set: the game is leaving
+		}
+		std::fprintf(stderr, "game menu: benchmark %s not started (%s, rc %d, status %d): %s\n", mode.c_str(), path.c_str(),
+					 out.rc, out.status, out.text.c_str());
+		SetBenchMessage(out.text.empty() ? std::string("The benchmark did not start.") : out.text);
+		g_bench_starting.store(false);
+	}).detach();
+}
+
+BenchResultsView ParseBenchResults(const std::string& text) {
+	BenchResultsView view;
+	int              column = 0;
+	size_t           pos    = 0;
+	while (pos < text.size()) {
+		size_t end = text.find('\n', pos);
+		if (end == std::string::npos) {
+			end = text.size();
+		}
+		std::string line = text.substr(pos, end - pos);
+		pos              = end + 1;
+		if (!line.empty() && line.back() == '\r') {
+			line.pop_back();
+		}
+		if (line.empty()) {
+			continue;
+		}
+		switch (line[0]) {
+			case '!': (void)std::sscanf(line.c_str() + 1, "%d %d", &view.index, &view.count); break;
+			case '@': view.title = line.substr(1); break;
+			case '=': view.notes.push_back(line.substr(1)); break;
+			case '|': column = 1; break;
+			case '#': {
+				BenchResultLine l;
+				l.section = true;
+				l.column  = column;
+				l.label   = line.substr(line.size() > 1 && line[1] == ' ' ? 2 : 1);
+				view.lines.push_back(std::move(l));
+				break;
+			}
+			default: {
+				BenchResultLine          l;
+				std::vector<std::string> f;
+				size_t                   start = 0;
+				for (size_t tab; (tab = line.find('\t', start)) != std::string::npos; start = tab + 1) {
+					f.push_back(line.substr(start, tab - start));
+				}
+				f.push_back(line.substr(start));
+				f.resize(4);
+				l.column = column;
+				l.label  = f[0];
+				l.value  = f[1];
+				l.delta  = f[2];
+				l.flag   = f[3].empty() ? 0 : f[3][0];
+				view.lines.push_back(std::move(l));
+				break;
+			}
+		}
+	}
+	return view;
+}
+
+void LoadBenchResults(int index) {
+	const char* program = BenchmarkProgram();
+	{
+		std::scoped_lock lock(g_mutex);
+		if (program == nullptr || g_bench_results.loading) {
+			return;
+		}
+		g_bench_results.loading = true;
+	}
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+	std::thread([path = std::string(program), index] {
+		const auto       out  = RunProgram(path, {"results", std::to_string(index)}, 32768);
+		BenchResultsView view = out.ok ? ParseBenchResults(out.text) : BenchResultsView {};
+		if (!out.ok || view.lines.empty()) {
+			view.error = out.text.empty() || out.ok ? std::string("No results.") : out.text;
+		}
+		{
+			std::scoped_lock lock(g_mutex);
+			g_bench_results = std::move(view); // loading false
+		}
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+	}).detach();
+}
+
+std::string BenchClearMessage() {
+	std::scoped_lock lock(g_mutex);
+	return g_bench_clear_message;
+}
+void SetBenchClearMessage(std::string message) {
+	{
+		std::scoped_lock lock(g_mutex);
+		g_bench_clear_message = std::move(message);
+	}
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// "<program> clear": the runs go to a bin folder (nothing is deleted); then the page shows what is left.
+void ClearBenchResults() {
+	const char* program = BenchmarkProgram();
+	if (program == nullptr || g_bench_clearing.exchange(true)) {
+		return;
+	}
+	g_bench_clear_armed.store(false);
+	SetBenchClearMessage("Clearing...");
+	std::thread([path = std::string(program)] {
+		const auto out = RunProgram(path, {"clear"}, 1024);
+		SetBenchClearMessage(out.text.empty() ? std::string(out.ok ? "Cleared." : "Could not clear the results.") : out.text);
+		g_bench_clearing.store(false);
+		LoadBenchResults(0);
+	}).detach();
+}
+
+// Left: an older run, Right: a newer one.
+void StepBenchResults(int left_right) {
+	int next = -1;
+	{
+		std::scoped_lock lock(g_mutex);
+		next = g_bench_results.index - left_right;
+		if (g_bench_results.loading || next < 0 || next >= g_bench_results.count) {
+			return;
+		}
+	}
+	LoadBenchResults(next);
+}
+
 void ApplyStaged(MenuState after);
 void KeepResolve(bool keep);
 bool LeavePrompt(const MenuState& from, MenuState to);
@@ -2248,10 +2516,11 @@ std::shared_ptr<const LibNpTrophy2::TrophyList> V2TrophiesNow() {
 	return cached;
 }
 
-enum class V2Main : uint8_t { Resume, Overlay, Settings, Trophies, Restart, Exit };
+enum class V2Main : uint8_t { Resume, Overlay, Settings, Trophies, Benchmark, Restart, Exit };
 std::vector<V2Main> V2MainRows() {
 	std::vector<V2Main> m {V2Main::Resume, V2Main::Overlay, V2Main::Settings};
 	if (V2TrophiesNow()) m.push_back(V2Main::Trophies);
+	if (BenchmarkProgram() != nullptr) m.push_back(V2Main::Benchmark); // (KYTY_MENU_BENCHMARK names the program)
 	if (RestartExitCode() != 0) m.push_back(V2Main::Restart);
 	m.push_back(V2Main::Exit);
 	return m;
@@ -3555,6 +3824,74 @@ int V2FocusRow(const V2Page& p, int selected) {
 	return at;
 }
 
+// ---- the Benchmark page and its results (KYTY_MENU_BENCHMARK) ----
+void V2BenchmarkRows(V2Page& p) {
+	p.title             = "Benchmark";
+	const int starting  = g_bench_starting.load() ? g_bench_starting_item.load() : -1;
+	V2Row start;
+	start.label         = starting == BenchStart ? "Starting..." : "Start benchmark";
+	start.desc          = "Restarts the game and replays the recorded route in the benchmark's own save, measuring it. Then the game "
+	                      "starts again from your save, which the benchmark never writes.";
+	start.activate      = [] { StartBenchmark(BenchStart); };
+	p.rows.push_back(std::move(start));
+	V2Row record;
+	const int choice    = g_bench_record_choice.load();
+	const int last      = static_cast<int>(kRecordMinutes.size()) - 1;
+	record.label        = starting == BenchRecord ? "Starting..." : "Record benchmark";
+	record.value        = std::to_string(kRecordMinutes[static_cast<size_t>(std::clamp(choice, 0, last))]) + " min"; // (arrows: the row's)
+	record.can_left     = choice > 0;
+	record.can_right    = choice < last;
+	record.desc         = "Left / Right: how long. The game restarts in a copy of your save: walk to the start, press R3 + D-pad "
+	                      "down, get in the car that comes. Recording starts once you are seated (red dot).";
+	record.step         = [last](int step) { g_bench_record_choice.store(std::clamp(g_bench_record_choice.load() + step, 0, last)); };
+	record.activate     = [] { StartBenchmark(BenchRecord); };
+	p.rows.push_back(std::move(record));
+	V2Row results;
+	results.label       = "Results";
+	results.submenu     = true;
+	results.desc        = "Measurements of the finished runs, newest first, each compared with the run before it on the same route.";
+	results.activate    = [] {
+		LoadBenchResults(0);
+		SetState({Page::BenchmarkResults, 0});
+	};
+	p.rows.push_back(std::move(results));
+	if (const auto message = BenchMessage(); !message.empty()) p.warn.push_back(message);
+}
+
+// The results page: the run's lines are drawn as a table by DrawV2BenchResults; the rows are the run picker and Clear.
+void V2BenchResultsRows(V2Page& p) {
+	BenchResultsView view;
+	{
+		std::scoped_lock lock(g_mutex);
+		view = g_bench_results;
+	}
+	p.title = "Benchmark results";
+	// Left / Right anywhere on the page pick the run (V2Navigate); the only row is Clear, so the table keeps its room.
+	if (view.count > 0) {
+		p.header.push_back("Run " + std::to_string(view.index + 1) + " of " + std::to_string(view.count) +
+		                   (view.title.empty() ? std::string() : "  \xc2\xb7  " + view.title) +
+		                   (view.count > 1 ? "    Left: older  \xc2\xb7  Right: newer" : "") + (view.loading ? "    loading..." : ""));
+	}
+	for (const auto& note: view.notes) p.header.push_back(note);
+	if (view.loading && view.lines.empty()) p.header.emplace_back("Loading...");
+	if (!view.error.empty()) p.warn.push_back(view.error);
+	V2Row clear;
+	clear.label    = "Clear all results";
+	clear.value    = g_bench_clear_armed.load() ? "press again" : "";
+	clear.desc     = "Each run is compared with the run before it on the same route. Clear: every run goes to the bin (nothing "
+	                 "is deleted; the route is kept), Cross twice.";
+	clear.activate = [] {
+		if (g_bench_clear_armed.load()) {
+			ClearBenchResults();
+		} else if (!g_bench_clearing.load()) {
+			g_bench_clear_armed.store(true);
+			SetBenchClearMessage("Press Cross again to move every run to the bin (nothing is deleted; the route is kept).");
+		}
+	};
+	p.rows.push_back(std::move(clear));
+	if (const auto message = BenchClearMessage(); !message.empty()) p.warn.push_back(message);
+}
+
 V2Page V2Build(const MenuState& state) {
 	V2Page p;
 	switch (state.page) {
@@ -3599,6 +3936,15 @@ V2Page V2Build(const MenuState& state) {
 					r.value      = t ? std::to_string(t->earned) + " / " + std::to_string(t->total) : std::string();
 					r.desc       = t ? "This game's trophies and your progress: " + std::to_string(t->percent) + " % complete." : std::string();
 					r.activate   = [] { SetState({Page::Trophies, 0}); };
+				} else if (m == V2Main::Benchmark) {
+					r.label    = "Benchmark";
+					r.submenu  = true;
+					r.value    = "own save";
+					r.desc     = "Replay or record a route in a save of its own, and the results of the finished runs.";
+					r.activate = [] {
+						if (!g_bench_starting.load()) SetBenchMessage("");
+						SetState({Page::Benchmark, BenchStart});
+					};
 				} else if (m == V2Main::Restart) {
 					const int n = NextStartChanges();
 					r.label     = "Restart game";
@@ -3665,6 +4011,8 @@ V2Page V2Build(const MenuState& state) {
 		}
 		case Page::Trophies: V2TrophyRows(p); break;
 		case Page::HdrAdjust: V2HdrRows(p); break;
+		case Page::Benchmark: V2BenchmarkRows(p); break;
+		case Page::BenchmarkResults: V2BenchResultsRows(p); break;
 		case Page::DeckyAsk: {
 			namespace DB     = DeckyBundle;
 			const DB::Status s = DB::Get();
@@ -3872,6 +4220,11 @@ void V2Back(const MenuState& state) {
 		case Page::PadJoin: SetState(g_join_back); break;
 		case Page::ConfirmExit: SetState(V2MainState(V2Main::Exit)); break;
 		case Page::ConfirmRestart: SetState(V2MainState(V2Main::Restart)); break;
+		case Page::Benchmark: SetState(V2MainState(V2Main::Benchmark)); break;
+		case Page::BenchmarkResults:
+			if (g_bench_clear_armed.exchange(false)) SetBenchClearMessage("");
+			SetState({Page::Benchmark, BenchResults});
+			break;
 		case Page::ConfirmKeep: KeepResolve(false); break;
 		case Page::ConfirmLeave: SetState(g_leave_back); break;
 		default: SetState({}); break;
@@ -3952,6 +4305,7 @@ bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat
 			to = (to + up_down + n) % n;
 			if (!p.rows[static_cast<size_t>(to)].heading) break;
 		}
+		if (state.page == Page::BenchmarkResults && g_bench_clear_armed.exchange(false)) SetBenchClearMessage("");
 		state.selected = to;
 		if (state.page == Page::Settings) {
 			g_v2_tab                 = static_cast<int>(V2TabOf(state));
@@ -3961,6 +4315,11 @@ bool V2Navigate(int up_down, int left_right, bool accept, bool back, bool repeat
 		return true;
 	}
 	V2Row& r = p.rows[static_cast<size_t>(sel)];
+	if (left_right != 0 && state.page == Page::BenchmarkResults) { // the run, from anywhere on the page
+		StepBenchResults(left_right);
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+		return true;
+	}
 	if (left_right != 0) {
 		if (r.enabled && r.step && (left_right < 0 ? r.can_left : r.can_right)) r.step(left_right);
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -4350,7 +4709,10 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 	// at 4K; one third cut most labels and values short) inside the central 90 %.
 	const float  f_body = 56.0f * s, f_head = 72.0f * s, f_desc = 48.0f * s, f_small = 40.0f * s;
 	const float  x0 = display.x * 0.05f, y0 = display.y * 0.05f;
-	const float  w = std::min(std::max(display.x * 0.40f, 1536.0f * s), display.x * 0.90f), h = display.y * 0.90f;
+	// (the benchmark results' two-column table takes the whole central 90 %.)
+	const float  w = state.page == Page::BenchmarkResults ? display.x * 0.90f
+	                                                      : std::min(std::max(display.x * 0.40f, 1536.0f * s), display.x * 0.90f);
+	const float  h = display.y * 0.90f;
 	const float  pad = 52.0f * s;
 	const ImU32  c_text = IM_COL32(236, 238, 244, 255), c_grey = IM_COL32(160, 166, 180, 255), c_dim = IM_COL32(110, 114, 126, 255);
 	const ImU32  c_value = IM_COL32(170, 205, 255, 255), c_amber = IM_COL32(255, 184, 72, 255), c_accent = IM_COL32(120, 170, 255, 255);
@@ -4493,6 +4855,44 @@ void DrawGameMenuV2(vk::Extent2D extent, const MenuState& state) {
 			px += V2TextSize(font, size, pr.label.c_str()).x + gap;
 		}
 	};
+
+	// The benchmark run's measurements, two columns (label, value, the difference with the run compared with),
+	// between the header and the rows.
+	if (state.page == Page::BenchmarkResults) {
+		BenchResultsView view;
+		{
+			std::scoped_lock lock(g_mutex);
+			view = g_bench_results;
+		}
+		const float line_h  = f_small * 1.18f;
+		const float gap     = 72.0f * s;
+		const float col_w   = (inner - gap) * 0.5f;
+		float       delta_w = V2TextSize(font, f_small, "+10.6 fps").x; // the widest difference shown, then a gap
+		for (const auto& l: view.lines) delta_w = std::max(delta_w, V2TextSize(font, f_small, l.delta.c_str()).x);
+		delta_w += 40.0f * s;
+		float       y_of[2] = {0.0f, 0.0f};
+		for (const auto& l: view.lines) {
+			const int   c  = std::clamp(l.column, 0, 1);
+			const float x  = left + static_cast<float>(c) * (col_w + gap);
+			float&      yy = y_of[c];
+			if (l.section) {
+				yy += yy > 0.0f ? line_h * 0.4f : 0.0f;
+				draw->AddText(font, f_small, {x, y + yy}, c_accent, l.label.c_str());
+				yy += line_h;
+				continue;
+			}
+			const std::string label = V2Fit(font, f_small, l.label, col_w * 0.55f);
+			draw->AddText(font, f_small, {x + 16.0f * s, y + yy}, c_grey, label.c_str());
+			const float vw = V2TextSize(font, f_small, l.value.c_str()).x;
+			draw->AddText(font, f_small, {x + col_w - delta_w - vw, y + yy}, c_text, l.value.c_str());
+			if (!l.delta.empty()) {
+				const ImU32 dc = l.flag == 'g' ? IM_COL32(120, 220, 140, 255) : l.flag == 'b' ? IM_COL32(255, 140, 120, 255) : c_dim;
+				draw->AddText(font, f_small, {x + col_w - V2TextSize(font, f_small, l.delta.c_str()).x, y + yy}, dc, l.delta.c_str());
+			}
+			yy += line_h;
+		}
+		y += std::max(y_of[0], y_of[1]) + 16.0f * s;
+	}
 
 	// Fixed areas from the bottom: button bar, description (4 lines), status lines.
 	const float bar_h    = f_small + 24.0f * s;
@@ -5246,6 +5646,76 @@ std::string ClockNow() {
 
 int TakeGameMenuPadSync() noexcept {
 	return g_pad_sync.exchange(0, std::memory_order_acq_rel);
+}
+
+namespace {
+// 0 nothing, 1 getting ready (amber), 2 recording (red), 3 paused: the player gets back in the car (amber), 4 replaying
+// (green; KYTY_BENCH_INDICATOR_MODE=replay). The state file is read at most 4 times a second, by whichever thread asks
+// first; it holds "<state> <ms>" (the benchmark module's SetState / StateWord).
+int BenchIndicator() noexcept {
+	static const char* const path = [] {
+		const char* p = std::getenv("KYTY_BENCH_INDICATOR");
+		return (p != nullptr && p[0] != '\0') ? p : static_cast<const char*>(nullptr);
+	}();
+	if (path == nullptr) {
+		return 0;
+	}
+	static std::atomic<int64_t> next_ns {0};
+	static std::atomic<int>     value {0};
+	const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	int64_t       due = next_ns.load(std::memory_order_relaxed);
+	if (now >= due && next_ns.compare_exchange_strong(due, now + 250'000'000)) {
+		int v = 0;
+		if (FILE* f = std::fopen(path, "r"); f != nullptr) {
+			char word[16] = {};
+			static const bool replay = [] {
+				const char* m = std::getenv("KYTY_BENCH_INDICATOR_MODE");
+				return m != nullptr && std::strcmp(m, "replay") == 0;
+			}();
+			if (std::fscanf(f, "%15s", word) == 1) {
+				if (std::strcmp(word, "run") == 0) {
+					v = replay ? 4 : 2;
+				} else if (std::strcmp(word, "pause") == 0) {
+					v = 3;
+				} else if (std::strcmp(word, "armed") == 0 || std::strcmp(word, "setup") == 0 || std::strcmp(word, "wait-car") == 0 ||
+						   std::strcmp(word, "board") == 0 || std::strcmp(word, "step") == 0 || std::strcmp(word, "placed") == 0 ||
+						   std::strcmp(word, "align") == 0) {
+					v = 1;
+				}
+			}
+			std::fclose(f);
+		}
+		if (value.exchange(v) != v) {
+			g_revision.fetch_add(1, std::memory_order_acq_rel);
+		}
+	}
+	return value.load(std::memory_order_relaxed);
+}
+} // namespace
+
+bool BenchIndicatorVisible() noexcept {
+	return BenchIndicator() != 0;
+}
+
+void DrawBenchIndicator(vk::Extent2D extent) {
+	const int kind = BenchIndicator();
+	if (kind == 0) {
+		return;
+	}
+	const float  w      = static_cast<float>(extent.width);
+	const float  scale  = std::max(std::min(w / 1280.0f, static_cast<float>(extent.height) / 720.0f), 0.5f);
+	const float  r      = 11.0f * scale;
+	const ImVec2 center {w - 24.0f * scale - r, 24.0f * scale + r};
+	const ImU32  color  = kind == 2 ? IM_COL32(235, 30, 30, 240) : kind == 4 ? IM_COL32(40, 200, 90, 240) : IM_COL32(255, 170, 40, 240);
+	const char*  label  = kind == 2 ? "REC" : kind == 4 ? "REPLAY" : kind == 3 ? "PAUSED" : "READY";
+	const float  size   = 18.0f * scale;
+	auto*        draw   = ImGui::GetForegroundDrawList();
+	const ImVec2 text   = ImGui::GetFont()->CalcTextSizeA(size, 1e9f, 0.0f, label);
+	draw->AddCircleFilled(center, r, color);
+	draw->AddCircle(center, r, IM_COL32(0, 0, 0, 170), 0, 2.0f * scale);
+	const ImVec2 at {center.x - r - 8.0f * scale - text.x, center.y - text.y * 0.5f};
+	draw->AddText(ImGui::GetFont(), size, {at.x + scale, at.y + scale}, IM_COL32(0, 0, 0, 200), label); // shadow
+	draw->AddText(ImGui::GetFont(), size, at, IM_COL32(255, 255, 255, 240), label);
 }
 
 uint64_t GameMenuRevision() noexcept {

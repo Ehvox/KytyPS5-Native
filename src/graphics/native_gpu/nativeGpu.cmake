@@ -289,6 +289,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/kytyps5-dxc-vk" DESTINATION .)
 	# Called by it: turns the Decky plugins off while the game runs and back on after.
 	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/kytyps5-decky.py" DESTINATION .)
+	# The benchmark (GTA VI), next to kytyps5-run.sh, which finds it there: the Home menu's Benchmark page.
+	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/kyty-bench.sh" DESTINATION bench)
+	install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/bench-report.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/bench-results.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/watch-system.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/watch-threads.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/README.md" DESTINATION bench)
+	# Vice Suite (CC BY-NC-SA 4.0, see its README): the module the benchmark drives the game with, and its loader.
+	install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/vice_suite.elf"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/LICENSE"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/README.md"
+		"${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/vice-suite-bench.patch" DESTINATION bench/vice-suite)
+	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/bench/vice-suite/libvs-kyty.so" DESTINATION bench/vice-suite)
 endif()
 
 add_executable(native_gpu_integer_patcher_tests EXCLUDE_FROM_ALL
@@ -497,6 +510,17 @@ if(LINUX)
 	if(BUILD_TESTING)
 		add_test(NAME menu_headset COMMAND $<TARGET_FILE:menu_headset_tests>)
 		add_dependencies(kyty_tests menu_headset_tests)
+	endif()
+
+	# The Home menu's Benchmark page: the real gameMenu.cpp with a script as the benchmark, linked in the same way.
+	add_executable(benchmark_menu_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BenchmarkMenuTests.cpp")
+	target_include_directories(benchmark_menu_tests PRIVATE ${inc_headers} "${KYTY_THIRD_PARTY_DIR}/imgui")
+	target_compile_options(benchmark_menu_tests PRIVATE -fno-pie)
+	target_link_options(benchmark_menu_tests PRIVATE -no-pie LINKER:--unresolved-symbols=ignore-all)
+	target_link_libraries(benchmark_menu_tests PRIVATE common imgui fmt::fmt Vulkan::Headers SDL3::SDL3-static nlohmann_json::nlohmann_json Threads::Threads)
+	if(BUILD_TESTING)
+		add_test(NAME benchmark_menu COMMAND $<TARGET_FILE:benchmark_menu_tests>)
+		add_dependencies(kyty_tests benchmark_menu_tests)
 	endif()
 
 	# Which start has a headset, and what a title's second executable keeps of it: the real main.cpp, emulator.cpp and loadExec.cpp, linked in the same way.

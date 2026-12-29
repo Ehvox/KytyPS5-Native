@@ -85,6 +85,12 @@ int DrawSaveListCard(const std::string& title, const std::vector<SaveCardRow>& r
 // Present thread, between ImGui::NewFrame() and ImGui::Render().
 void DrawGameMenu(vk::Extent2D extent);
 
+// The benchmark's indicator (KYTY_BENCH_INDICATOR names the benchmark module's state file; set in the benchmark's
+// sessions only): a dot and a word top right, REC (red) while recording, REPLAY (green) while replaying, READY or
+// PAUSED (amber) while getting ready or waiting for the player to be back in the car.
+[[nodiscard]] bool BenchIndicatorVisible() noexcept;
+void               DrawBenchIndicator(vk::Extent2D extent);
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_GAMEMENU_H_
