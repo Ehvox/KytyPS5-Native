@@ -14,6 +14,10 @@ class CommandBuffer;
 class Presenter;
 } // namespace Libs::Graphics
 
+namespace Libs::Hmd2 {
+struct ReprojectionPicture;
+} // namespace Libs::Hmd2
+
 namespace Libs::VideoOut {
 
 struct VideoOutBufferAttribute2;
@@ -85,6 +89,8 @@ private:
 [[nodiscard]] VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height,
                                            Graphics::Presenter& presenter);
 void                          VideoOutShutdown();
+// sceHmd2ReprojectionSetParamWithBuffer, on the title's thread: memory for the picture of a flip of headset buffer `index`.
+void ReserveHeadsetPicture(int index, const Hmd2::ReprojectionPicture& picture);
 // The labels the flip and wait packets name a port's buffers by, and the port's bus; nullptr for a
 // closed port.
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus);
@@ -92,6 +98,7 @@ uint64_t* VideoOutGetBufferLabels(int handle, int* bus);
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
 KYTY_SYSV_ABI int  VideoOutClose(int handle);
 KYTY_SYSV_ABI int  VideoOutSetFlipMaster(int slave_handle, int master_handle);
+KYTY_SYSV_ABI int  VideoOutClearFlipMaster(int slave_handle);
 KYTY_SYSV_ABI void VideoOutAddBufferAttributeOption(VideoOutBufferAttribute2* attribute,
                                                    uint64_t option);
 KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribute,
@@ -100,10 +107,12 @@ KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribu
                                                uint32_t dcc_control,
                                                uint64_t dcc_cb_register_clear_color);
 KYTY_SYSV_ABI int  VideoOutSetFlipRate(int handle, int rate);
-// KYTY_FLIP_RATE, switchable while the game runs (the in-game menu): 0-2 overrides the title's flip rate, -1 keeps it.
+// KYTY_FLIP_RATE, switchable while the game runs (the in-game menu): 0-2 overrides the title's flip rate, 3 is 40 frames a second (Vrr::CAP_40), -1 keeps it.
 int                VideoOutFlipRateOverride();
+// The vblank rate the title gets now (Hz: 60, or 120 in its 120 Hz mode); the flip rate cap divides it. Any thread.
+uint32_t           VideoOutVblankHz();
 void               VideoOutSetFlipRateOverride(int rate);
-// The flip rate the title itself asked for (VideoOutSetFlipRate; 0 until it asks), -1 before the video output opens.
+// The flip rate the title itself asked for (VideoOutSetFlipRate), -1 while it has not: every vblank then. Any thread.
 int                VideoOutTitleFlipRate();
 KYTY_SYSV_ABI int  VideoOutAddFlipEvent(LibKernel::EventQueue::KernelEqueue eq, int handle,
                                         void* udata);
@@ -113,6 +122,9 @@ KYTY_SYSV_ABI int VideoOutAddPreVblankStartEvent(LibKernel::EventQueue::KernelEq
                                                  void* udata);
 KYTY_SYSV_ABI int VideoOutAddOutputModeEvent(LibKernel::EventQueue::KernelEqueue eq, int handle,
                                              void* udata);
+// The event of a change of VRR (Vrr::TitleSees). Registered only with KYTY_VRR_TELL_TITLE=1; without it both answer OK and nothing is ever sent.
+KYTY_SYSV_ABI int VideoOutAddVrrStatusEvent(LibKernel::EventQueue::KernelEqueue eq, int handle, void* udata);
+KYTY_SYSV_ABI int VideoOutDeleteVrrStatusEvent(LibKernel::EventQueue::KernelEqueue eq, int handle);
 KYTY_SYSV_ABI int VideoOutDeleteFlipEvent(LibKernel::EventQueue::KernelEqueue eq, int handle);
 KYTY_SYSV_ABI int VideoOutDeleteVblankEvent(LibKernel::EventQueue::KernelEqueue eq, int handle);
 KYTY_SYSV_ABI int VideoOutDeletePreVblankStartEvent(LibKernel::EventQueue::KernelEqueue eq,
@@ -137,6 +149,8 @@ KYTY_SYSV_ABI int VideoOutGetEventData(const LibKernel::EventQueue::KernelEvent*
 KYTY_SYSV_ABI int VideoOutGetEventCount(const LibKernel::EventQueue::KernelEvent* ev);
 KYTY_SYSV_ABI int VideoOutWaitVblank(int handle);
 KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* status);
+// sceVideoOutGetOutputStatusWithVrr: the 48 bytes of the output status and the range behind them. Writes 56 bytes.
+KYTY_SYSV_ABI int VideoOutGetOutputStatusWithVrr(int handle, void* status);
 KYTY_SYSV_ABI int VideoOutAllowOutputResolutionWqhdDetection(int handle);
 KYTY_SYSV_ABI int VideoOutVrrPegToFixedRate(int handle, uint64_t arg1, uint64_t arg2);
 KYTY_SYSV_ABI int VideoOutVrrUnpegFromFixedRate(int handle);

@@ -1,5 +1,7 @@
 #include "libs/padProfiles.h"
 
+#include "common/shippedFile.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -48,15 +50,19 @@ const TargetInfo kTargets[] = {
     {"R2", "R2"},             {"R2@191", "R2 at 75%"},  {"R2@128", "R2 at 50%"},  {"R2@64", "R2 at 25%"},
     {"L3", "L3"},             {"R3", "R3"},             {"Options", "Options"},   {"TouchPad", "Touchpad click"},
     {"Up", "D-pad up"},       {"Down", "D-pad down"},   {"Left", "D-pad left"},   {"Right", "D-pad right"},
+    {"GyroToggle", "Tilt with right stick"}, // on / off; for a pad without a gyro
 };
 const int kTargetCount = static_cast<int>(std::size(kTargets));
 
 namespace {
 
 constexpr std::array<const char*, static_cast<size_t>(Strength::Count)> kStrengthKeys = {
-    "vibration", "trigger_effects", "speaker_volume", "trackpad_click"};
-constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMax = {100, 100, 200, 200};
+    "vibration",        "trigger_effects", "speaker_volume", "trackpad_click",
+    "light_brightness", "stick_dead_zone", "trigger_start",  "trigger_end"};
+constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMin = {0, 0, 0, 0, 10, 0, 0, 50};
+constexpr std::array<int, static_cast<size_t>(Strength::Count)> kStrengthMax = {100, 100, 200, 200, 100, 30, 50, 100};
 constexpr std::array<const char*, static_cast<size_t>(Option::Count)> kOptionKeys = {"grip_speaker", "receiver_mono"};
+constexpr const char* kHeadsetKind = "headset";
 // Bounds: profiles kept (kinds seen in this run), mapping lines per layer, lines of other games kept per file.
 constexpr size_t kMaxProfiles   = 16;
 constexpr size_t kMaxMapLines   = 64;
@@ -117,27 +123,6 @@ std::filesystem::path Directory() {
 	return std::filesystem::path(home != nullptr ? home : ".") / ".config" / "KytyPS5-Native" / "controllers";
 }
 
-// The game's title-defaults file, the first found (the run script's order). Empty when there is none.
-std::filesystem::path TitleDefaultsFile(const std::string& title) {
-	std::vector<std::filesystem::path> dirs;
-	if (const char* dir = std::getenv("KYTY_TITLE_DEFAULTS_DIR"); dir != nullptr && dir[0] != '\0') {
-		dirs.emplace_back(dir);
-	} else {
-		std::error_code ec;
-		if (const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec); !ec) {
-			dirs.push_back(exe.parent_path() / "title-defaults");
-		}
-		dirs.emplace_back("/usr/share/kytyps5-native/title-defaults");
-	}
-	for (const auto& dir: dirs) {
-		std::error_code ec;
-		if (auto file = dir / (title + ".json"); std::filesystem::is_regular_file(file, ec)) {
-			return file;
-		}
-	}
-	return {};
-}
-
 // The "controllers" block of the game's title-defaults file for this kind; anything else in the file is skipped.
 std::map<std::string, std::string, std::less<>> LoadShipped(const std::string& kind) {
 	std::map<std::string, std::string, std::less<>> shipped;
@@ -145,7 +130,7 @@ std::map<std::string, std::string, std::less<>> LoadShipped(const std::string& k
 	if (title.empty()) {
 		return shipped;
 	}
-	const auto file = TitleDefaultsFile(title);
+	const auto file = Common::TitleDefaultsFile(title);
 	if (file.empty()) {
 		return shipped;
 	}
@@ -212,10 +197,11 @@ Profile Load(const std::string& kind) {
 			if (setting == kStrengthKeys[i]) {
 				char*      end = nullptr;
 				const long v   = std::strtol(value.c_str(), &end, 10);
-				if (end != value.c_str() && *end == '\0' && v >= 0 && v <= kStrengthMax[i]) {
+				if (end != value.c_str() && *end == '\0' && v >= kStrengthMin[i] && v <= kStrengthMax[i]) {
 					strength[i] = static_cast<int>(v);
 				} else {
-					std::fprintf(stderr, "pad: %s: '%s' ignored (0-%d)\n", kind.c_str(), line.c_str(), kStrengthMax[i]);
+					std::fprintf(stderr, "pad: %s: '%s' ignored (%d-%d)\n", kind.c_str(), line.c_str(), kStrengthMin[i],
+					             kStrengthMax[i]);
 				}
 				used = true;
 			}
@@ -336,7 +322,7 @@ void SetStrengthLocked(int id, Profile& p, size_t i, bool title, int percent) {
 	if (title && TitleStore().empty()) {
 		return;
 	}
-	(title ? p.title_strength : p.strength)[i] = percent < 0 ? -1 : std::min(percent, kStrengthMax[i]);
+	(title ? p.title_strength : p.strength)[i] = percent < 0 ? -1 : std::clamp(percent, kStrengthMin[i], kStrengthMax[i]);
 	Changed(id, p);
 }
 
@@ -375,11 +361,13 @@ std::string KindLabel(std::string_view kind) {
 	if (kind == "xbox") {
 		return "Xbox controllers";
 	}
+	if (kind == kHeadsetKind) {
+		return "VR controllers";
+	}
 	return "controllers with USB id " + std::string(kind.size() > 4 ? kind.substr(4) : kind);
 }
 
-void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
-	auto             kind = KindFor(vendor, product, type);
+static void NoteKind(int id, std::string kind) {
 	std::scoped_lock lock(g_mutex);
 	if (g_profiles.find(kind) == g_profiles.end()) {
 		if (g_profiles.size() >= kMaxProfiles) {
@@ -398,6 +386,14 @@ void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
 	}
 	// No revision change: noting a pad changes no other pad's mapping.
 	g_pad_kinds[id] = std::move(kind);
+}
+
+void NotePad(int id, uint16_t vendor, uint16_t product, SDL_GamepadType type) {
+	NoteKind(id, KindFor(vendor, product, type));
+}
+
+void NoteHeadset(int id) {
+	NoteKind(id, kHeadsetKind);
 }
 
 void ForgetPad(int id) {

@@ -1,15 +1,3 @@
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <winsock2.h>
-#include <windows.h>
-#include <iphlpapi.h>
-#include <ws2tcpip.h>
-#ifdef s_addr
-#undef s_addr
-#endif
-#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -20,7 +8,6 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#endif
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -33,6 +20,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "libs/webClient.h"
 
 #include <algorithm>
 #include <array>
@@ -118,6 +106,8 @@ public:
 	int  ResolverCreate(const char* name, int memid);
 	bool ResolverDestroy(int rid);
 	bool ResolverValid(int rid);
+	void ResolverSetError(int rid, int error);
+	bool ResolverGetError(int rid, int* error);
 
 	Id   SslInit(uint64_t pool_size);
 	bool SslTerm(Id ssl_ctx_id);
@@ -154,7 +144,14 @@ public:
 	bool HttpSetRecvTimeOut(Id id, uint32_t usec);
 	bool HttpSetAutoRedirect(Id id, int enable);
 	bool HttpSetAuthEnabled(Id id, int enable);
-	bool HttpMarkRequestSent(Id req_id, int result);
+	bool HttpSetInflate(Id id, bool enable);
+	// Sends the request when web requests are allowed, else it ends as a timeout. The result is HTTP_ERROR_EAGAIN while a
+	// request that does not block is on its way.
+	int  HttpSendRequest(Id req_id, const void* body, size_t size);
+	int  HttpReadData(Id req_id, void* data, size_t size);
+	bool HttpAbortRequest(Id req_id);
+	// The call of a sent request, for waiting; finished: the title read its answer to the end.
+	std::shared_ptr<Web::Call> HttpGetCall(Id req_id, bool* finished);
 	bool HttpGetRequestResponse(Id req_id, int* send_result, int* status_code, const char** headers,
 	                            size_t* headers_size, uint64_t* content_length);
 
@@ -174,6 +171,7 @@ private:
 		bool        used = false;
 		std::string name;
 		int         memid = 0;
+		int         error = 0; // how its last lookup ended
 	};
 
 	struct Http {
@@ -194,6 +192,7 @@ private:
 		bool                    nonblock        = false;
 		bool                    auto_redirect   = true;
 		bool                    auth_enabled    = true;
+		bool                    inflate         = false;
 		HttpsCallback           ssl_cbfunc      = nullptr;
 		void*                   ssl_user_arg    = nullptr;
 		uint32_t                ssl_flags       = 0xA7;
@@ -227,9 +226,15 @@ private:
 		uint64_t    content_length = 0;
 		bool        send_attempted = false;
 		int         send_result    = HTTP_ERROR_BEFORE_SEND;
-		int         status_code    = 0;
-		std::string response_headers;
+		std::shared_ptr<Web::Call> call; // set when it was really sent
+		size_t      body_read      = 0;
+		bool        finished       = false;
+
+		[[nodiscard]] std::string WholeUrl() const;
+		[[nodiscard]] int         Result() const;
 	};
+
+	HttpRequest* FindRequest(Id req_id);
 
 	HttpBase* FindHttpBase(Id id, bool include_request);
 
@@ -334,6 +339,24 @@ bool Network::ResolverDestroy(int rid) {
 	}
 
 	return false;
+}
+
+void Network::ResolverSetError(int rid, int error) {
+	Common::LockGuard lock(m_mutex);
+
+	if (rid >= 0 && rid < RESOLVERS_MAX && m_resolvers[rid].used) {
+		m_resolvers[rid].error = error;
+	}
+}
+
+bool Network::ResolverGetError(int rid, int* error) {
+	Common::LockGuard lock(m_mutex);
+
+	if (rid < 0 || rid >= RESOLVERS_MAX || !m_resolvers[rid].used) {
+		return false;
+	}
+	*error = m_resolvers[rid].error;
+	return true;
 }
 
 bool Network::ResolverValid(int rid) {
@@ -629,7 +652,12 @@ bool Network::HttpDeleteRequest(Id req_id) {
 	Common::LockGuard lock(m_mutex);
 
 	if (HttpValidRequest(req_id)) {
-		m_requests[req_id.GetId()].used = false;
+		auto& request = m_requests[req_id.GetId()];
+		request.used  = false;
+		if (request.call) {
+			request.call->Cancel();
+			request.call.reset();
+		}
 
 		return true;
 	}
@@ -648,21 +676,148 @@ bool Network::HttpSetRequestContentLength(Id req_id, uint64_t content_length) {
 	return false;
 }
 
-bool Network::HttpMarkRequestSent(Id req_id, int result) {
+// A request made with a path alone gets the scheme and host of its connection.
+std::string Network::HttpRequest::WholeUrl() const {
+	if (url.find("://") != std::string::npos) {
+		return url;
+	}
+	const auto& base   = HttpConnection::url;
+	const auto  scheme = base.find("://");
+	const auto  host   = base.substr(0, scheme == std::string::npos ? scheme : base.find('/', scheme + 3));
+	return host + (url.starts_with('/') ? "" : "/") + url;
+}
+
+int Network::HttpRequest::Result() const {
+	if (!send_attempted || !call) {
+		return send_attempted ? send_result : HTTP_ERROR_BEFORE_SEND;
+	}
+	if (!call->Done()) {
+		return HTTP_ERROR_EAGAIN;
+	}
+	switch (call->Get().failure) {
+		case Web::Failure::None: return OK;
+		case Web::Failure::Resolve: return HTTP_ERROR_RESOLVER_ENOHOST;
+		case Web::Failure::Connect: return HTTP_ERROR_NETWORK;
+		case Web::Failure::Secure: return HTTP_ERROR_SSL;
+		case Web::Failure::TooLarge: return HTTP_ERROR_OUT_OF_MEMORY;
+		case Web::Failure::Cancelled: return HTTP_ERROR_ABORTED;
+		case Web::Failure::Timeout:
+		case Web::Failure::Unavailable: break;
+	}
+	return HTTP_ERROR_TIMEOUT;
+}
+
+// Under m_mutex.
+Network::HttpRequest* Network::FindRequest(Id req_id) {
+	if (req_id.GetType() != Id::Type::Request || req_id.GetId() < 0 ||
+	    static_cast<size_t>(req_id.GetId()) >= m_requests.size() || !m_requests[req_id.GetId()].used) {
+		return nullptr;
+	}
+	return &m_requests[req_id.GetId()];
+}
+
+int Network::HttpSendRequest(Id req_id, const void* body, size_t size) {
+	std::shared_ptr<Web::Call> call;
+	bool                       nonblock = false;
+	{
+		Common::LockGuard lock(m_mutex);
+
+		auto* request = FindRequest(req_id);
+		if (request == nullptr) {
+			return HTTP_ERROR_INVALID_ID;
+		}
+		if (request->call && !request->call->Done()) {
+			return HTTP_ERROR_EAGAIN; // on its way: a title that does not block asks again
+		}
+		request->send_attempted = true;
+		request->send_result    = HTTP_ERROR_TIMEOUT;
+		request->body_read      = 0;
+		request->finished       = false;
+		request->call.reset();
+		const auto url = request->WholeUrl();
+		if (!Config::WebRequestsAllowed()) {
+			static std::atomic_uint32_t logged {0};
+			if (logged.fetch_add(1) < 16) {
+				Log::WriteToConsoleAndLog(fmt::format("web request not sent (no internet access for the game): {} {}\n",
+				                                      request->method, Web::ForLog(url)));
+			}
+			return request->send_result;
+		}
+		Web::Request web;
+		web.method     = request->method;
+		web.url        = url;
+		web.user_agent = request->user_agent;
+		for (const auto& header: request->headers) {
+			web.headers.emplace_back(header.name, header.value);
+		}
+		if (body != nullptr) {
+			web.body.assign(static_cast<const char*>(body), size);
+		}
+		web.connect_timeout_ms = request->connect_timeout / 1000u;
+		web.timeout_ms         = request->connect_timeout / 1000u + request->send_timeout / 1000u + request->recv_timeout / 1000u;
+		web.follow_redirects   = request->auto_redirect;
+		web.inflate            = request->inflate;
+		request->call          = Web::Start(std::move(web));
+		call                   = request->call;
+		nonblock               = request->nonblock;
+	}
+	if (nonblock) {
+		return OK; // sent; the answer's functions say HTTP_ERROR_EAGAIN until it is there
+	}
+	call->Wait(-1);
+	Common::LockGuard lock(m_mutex);
+	const auto*       request = FindRequest(req_id);
+	return request != nullptr ? request->Result() : HTTP_ERROR_INVALID_ID;
+}
+
+int Network::HttpReadData(Id req_id, void* data, size_t size) {
 	Common::LockGuard lock(m_mutex);
 
-	if (req_id.GetType() == Id::Type::Request && req_id.GetId() >= 0 &&
-	    static_cast<size_t>(req_id.GetId()) < m_requests.size() &&
-	    m_requests[req_id.GetId()].used) {
-		auto& request          = m_requests[req_id.GetId()];
-		request.send_attempted = true;
-		request.send_result    = result;
-		request.status_code    = (result == OK ? 200 : 0);
-		request.response_headers.clear();
-		return true;
+	auto* request = FindRequest(req_id);
+	if (request == nullptr) {
+		return HTTP_ERROR_INVALID_ID;
 	}
+	if (const int result = request->Result(); result != OK) {
+		return result;
+	}
+	if (request->method == "HEAD") {
+		return HTTP_ERROR_READ_BY_HEAD_METHOD;
+	}
+	const auto& body = request->call->Get().body;
+	const auto  take =
+	    std::min({size, body.size() - request->body_read, static_cast<size_t>(std::numeric_limits<int>::max())});
+	std::memcpy(data, body.data() + request->body_read, take);
+	request->body_read += take;
+	request->finished = take == 0;
+	return static_cast<int>(take);
+}
 
-	return false;
+bool Network::HttpAbortRequest(Id req_id) {
+	Common::LockGuard lock(m_mutex);
+
+	const auto* request = FindRequest(req_id);
+	if (request != nullptr && request->call) {
+		request->call->Cancel();
+	}
+	return request != nullptr;
+}
+
+std::shared_ptr<Web::Call> Network::HttpGetCall(Id req_id, bool* finished) {
+	Common::LockGuard lock(m_mutex);
+
+	const auto* request = FindRequest(req_id);
+	*finished           = request != nullptr && request->finished;
+	return request != nullptr ? request->call : nullptr;
+}
+
+bool Network::HttpSetInflate(Id id, bool enable) {
+	Common::LockGuard lock(m_mutex);
+
+	HttpBase* base = FindHttpBase(id, true);
+	if (base != nullptr) {
+		base->inflate = enable;
+	}
+	return base != nullptr;
 }
 
 bool Network::HttpGetRequestResponse(Id req_id, int* send_result, int* status_code,
@@ -670,28 +825,28 @@ bool Network::HttpGetRequestResponse(Id req_id, int* send_result, int* status_co
                                      uint64_t* content_length) {
 	Common::LockGuard lock(m_mutex);
 
-	if (req_id.GetType() != Id::Type::Request || req_id.GetId() < 0 ||
-	    static_cast<size_t>(req_id.GetId()) >= m_requests.size() ||
-	    !m_requests[req_id.GetId()].used) {
+	const auto* request = FindRequest(req_id);
+	if (request == nullptr) {
 		return false;
 	}
-
-	const auto& request = m_requests[req_id.GetId()];
+	static const Web::Answer none;
+	const int                result = request->Result();
+	const auto&              answer = result == OK ? request->call->Get() : none;
 
 	if (send_result != nullptr) {
-		*send_result = (request.send_attempted ? request.send_result : HTTP_ERROR_BEFORE_SEND);
+		*send_result = result;
 	}
 	if (status_code != nullptr) {
-		*status_code = request.status_code;
+		*status_code = answer.status;
 	}
 	if (headers != nullptr) {
-		*headers = request.response_headers.c_str();
+		*headers = answer.headers.c_str();
 	}
 	if (headers_size != nullptr) {
-		*headers_size = request.response_headers.size();
+		*headers_size = answer.headers.size();
 	}
 	if (content_length != nullptr) {
-		*content_length = 0;
+		*content_length = answer.body.size();
 	}
 
 	return true;
@@ -879,51 +1034,23 @@ namespace Net {
 
 LIB_NAME("Net", "Net");
 
-#if defined(_WIN32)
-using NativeSocket                                  = SOCKET;
-static constexpr NativeSocket INVALID_NATIVE_SOCKET = INVALID_SOCKET;
-using SocketLength                                  = int;
-using SocketIoLength                                = int;
-#else
 using NativeSocket                                  = int;
 static constexpr NativeSocket INVALID_NATIVE_SOCKET = -1;
 using SocketLength                                  = socklen_t;
 using SocketIoLength                                = size_t;
-#endif
 
 struct SocketTransport {
 	SocketTransport(NativeSocket value, int socket_type): socket(value), type(socket_type) {}
 	~SocketTransport() { Close(); }
-	bool HasPendingReceive() const {
-#if defined(_WIN32)
-		return buffered_bytes.load(std::memory_order_relaxed) != 0 ||
-		       receive_shutdown.load(std::memory_order_relaxed);
-#else
-		return false;
-#endif
-	}
 	int Close() {
-#if defined(_WIN32)
-		receive_shutdown.store(true, std::memory_order_relaxed);
-#endif
 		const auto value = socket.exchange(INVALID_NATIVE_SOCKET);
 		if (value == INVALID_NATIVE_SOCKET) {
 			return 0;
 		}
-#if defined(_WIN32)
-		return closesocket(value);
-#else
 		return ::close(value);
-#endif
 	}
 	std::atomic<NativeSocket> socket;
 	const int                type;
-#if defined(_WIN32)
-	std::mutex         receive_mutex;
-	std::vector<char>  receive_buffer;
-	std::atomic_size_t buffered_bytes   = 0;
-	std::atomic_bool   receive_shutdown = false;
-#endif
 };
 
 struct P2pEndpoint {
@@ -952,7 +1079,6 @@ static constexpr int                         SOCKET_FD_MIN = 128;
 static constexpr int                         SOCKET_FD_MAX = 1024;
 static Common::Mutex                         g_socket_mutex;
 static std::array<SocketSlot, SOCKET_FD_MAX> g_sockets;
-static std::atomic_bool                      g_winsock_initialized = false;
 
 constexpr int      EPOLL_ID_BASE = SOCKET_FD_MAX;
 constexpr uint32_t EPOLL_IN      = 0x00000001;
@@ -995,19 +1121,6 @@ static void RemoveSocketFromEpolls(int id) {
 	g_epoll_changed.notify_all();
 }
 
-static bool EnsureSocketBackend() {
-#if defined(_WIN32)
-	if (!g_winsock_initialized.load()) {
-		WSADATA data {};
-		if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
-			return false;
-		}
-		g_winsock_initialized = true;
-	}
-#endif
-	return true;
-}
-
 static int SetGuestSocketError(int error) {
 	*Posix::GetErrorAddr() = error;
 	return -1;
@@ -1018,40 +1131,6 @@ static int ConvertHostSocketError(int error) {
 		return 0;
 	}
 	int posix_error = Posix::POSIX_EIO;
-#if defined(_WIN32)
-	switch (error) {
-		case WSAEACCES: posix_error = Posix::POSIX_EACCES; break;
-		case WSAEADDRINUSE: posix_error = Posix::POSIX_EADDRINUSE; break;
-		case WSAEADDRNOTAVAIL: posix_error = Posix::POSIX_EADDRNOTAVAIL; break;
-		case WSAEAFNOSUPPORT: posix_error = Posix::POSIX_EAFNOSUPPORT; break;
-		case WSAEFAULT: posix_error = Posix::POSIX_EFAULT; break;
-		case WSAEINTR: posix_error = Posix::POSIX_EINTR; break;
-		case WSAEINVAL: posix_error = Posix::POSIX_EINVAL; break;
-		case WSAEISCONN: posix_error = Posix::POSIX_EISCONN; break;
-		case WSAEMFILE: posix_error = Posix::POSIX_EMFILE; break;
-		case WSAEMSGSIZE: posix_error = Posix::POSIX_EMSGSIZE; break;
-		case WSAENOBUFS: posix_error = Posix::POSIX_ENOBUFS; break;
-		case WSAENETDOWN: posix_error = Posix::POSIX_ENETDOWN; break;
-		case WSAENETRESET: posix_error = Posix::POSIX_ENETRESET; break;
-		case WSAENETUNREACH: posix_error = Posix::POSIX_ENETUNREACH; break;
-		case WSAENOTCONN: posix_error = Posix::POSIX_ENOTCONN; break;
-		case WSAENOTSOCK: posix_error = Posix::POSIX_ENOTSOCK; break;
-		case WSAENOPROTOOPT: posix_error = Posix::POSIX_ENOPROTOOPT; break;
-		case WSAEOPNOTSUPP: posix_error = Posix::POSIX_EOPNOTSUPP; break;
-		case WSAEPROTONOSUPPORT: posix_error = Posix::POSIX_EPROTONOSUPPORT; break;
-		case WSAESHUTDOWN: posix_error = Posix::POSIX_ESHUTDOWN; break;
-		case WSAETIMEDOUT: posix_error = Posix::POSIX_ETIMEDOUT; break;
-		case WSAEWOULDBLOCK: posix_error = Posix::POSIX_EWOULDBLOCK; break;
-		case WSAECONNABORTED: posix_error = Posix::POSIX_ECONNABORTED; break;
-		case WSAECONNREFUSED: posix_error = Posix::POSIX_ECONNREFUSED; break;
-		case WSAECONNRESET: posix_error = Posix::POSIX_ECONNRESET; break;
-		case WSAEDESTADDRREQ: posix_error = Posix::POSIX_EDESTADDRREQ; break;
-		case WSAEHOSTUNREACH: posix_error = Posix::POSIX_EHOSTUNREACH; break;
-		case WSAEINPROGRESS: posix_error = Posix::POSIX_EINPROGRESS; break;
-		case WSAEALREADY: posix_error = Posix::POSIX_EALREADY; break;
-		default: break;
-	}
-#else
 	switch (error) {
 		case EACCES: posix_error = Posix::POSIX_EACCES; break;
 		case EADDRINUSE: posix_error = Posix::POSIX_EADDRINUSE; break;
@@ -1088,16 +1167,11 @@ static int ConvertHostSocketError(int error) {
 		case EALREADY: posix_error = Posix::POSIX_EALREADY; break;
 		default: break;
 	}
-#endif
 	return posix_error;
 }
 
 static int SetHostSocketError() {
-#if defined(_WIN32)
-	return SetGuestSocketError(ConvertHostSocketError(WSAGetLastError()));
-#else
 	return SetGuestSocketError(ConvertHostSocketError(errno));
-#endif
 }
 
 static int ConvertFamily(int family) {
@@ -1128,11 +1202,7 @@ static int ConvertSocketOptionName(int level, int option) {
 	} else if (level == 41 && option == 27) {
 		return IPV6_V6ONLY;
 	}
-#if defined(_WIN32)
-	return option;
-#else
 	return -1;
-#endif
 }
 
 static int* P2pSocketOption(P2pEndpoint& endpoint, int option) {
@@ -1163,14 +1233,12 @@ static int ConvertMessageFlags(int flags) {
 	if ((flags & guest_msg_waitall) != 0) {
 		host_flags |= MSG_WAITALL;
 	}
-#if !defined(_WIN32)
 	if ((flags & guest_msg_dontwait) != 0) {
 		host_flags |= MSG_DONTWAIT;
 	}
 	if ((flags & guest_msg_nosignal) != 0) {
 		host_flags |= MSG_NOSIGNAL;
 	}
-#endif
 
 	flags &= ~(guest_msg_peek | guest_msg_dontroute | guest_msg_waitall | guest_msg_dontwait |
 	           guest_msg_nosignal);
@@ -1181,6 +1249,8 @@ static int ConvertMessageFlags(int flags) {
 
 	return host_flags;
 }
+
+constexpr uint32_t GUEST_SOCKADDR_IN_SIZE = 16;
 
 static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_storage* out,
                                 SocketLength* out_len) {
@@ -1204,7 +1274,8 @@ static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_sto
 		return -1;
 	}
 
-	if (addrlen < 8) {
+	// Port and address are in the first 8 bytes, but a PS5 (12.40) refuses a sendto with a record of 8, as FreeBSD does.
+	if (addrlen < GUEST_SOCKADDR_IN_SIZE) {
 		*Posix::GetErrorAddr() = Posix::POSIX_EINVAL;
 		return -1;
 	}
@@ -1218,16 +1289,45 @@ static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_sto
 	return 0;
 }
 
-// KYTY_NET_OFFLINE_ISOLATE=1 (read once at the first check; unset or anything else: off): while the configuration says
-// the network is not connected, DNS lookups other than localhost fail with ENETDOWN, a wildcard bind is narrowed to
-// 127.0.0.1, other non-loopback binds fail with ENETDOWN, non-loopback connect / send / sendto fail with ENETUNREACH,
-// and the host's network information is reported empty (Teo, KytyPS5-Native 7fac0a29). Unset: none of this, as before.
-static bool OfflineIsolated() {
-	static const bool isolate = [] {
-		const char* v = std::getenv("KYTY_NET_OFFLINE_ISOLATE");
-		return v != nullptr && v[0] == '1'; // opt-in (etisare's dev)
+// Nothing the title sends leaves this PC, unless the configuration connects it to this PC's network
+// (Config::IsNetworkConnected: KYTY_NET_CONNECTED=1 with KYTY_NET_INTERNET=1, or --network-connected): DNS lookups other
+// than localhost fail, a wildcard bind is narrowed to 127.0.0.1, other non-loopback binds fail with ENETDOWN,
+// non-loopback connect / send / sendto fail with ENETUNREACH, and this PC's network information is not given
+// (Teo, KytyPS5-Native 7fac0a29).
+static bool OutsideBlocked() {
+	return !Config::IsNetworkConnected();
+}
+
+// Says in the log what was refused, so that a title that does not get on without it can be told from its log. The first
+// few only: a title may try again all the time.
+static void LogBlocked(const char* what, const std::string& where) {
+	static std::atomic_uint32_t logged {0};
+	if (logged.fetch_add(1) < 16) {
+		Log::WriteToConsoleAndLog(fmt::format("network: {} {} refused (no internet access for the game)\n", what, where));
+	}
+}
+
+static std::string HostAddrText(const sockaddr_storage& addr) {
+	if (addr.ss_family != AF_INET) {
+		return "?";
+	}
+	const auto* in                    = reinterpret_cast<const sockaddr_in*>(&addr);
+	char        text[INET_ADDRSTRLEN] = {};
+	inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text));
+	return fmt::format("{}:{}", text, ntohs(in->sin_port));
+}
+
+// The title is told of a network that is not there (Config::NetworkLooksConnected): what OutsideBlocked blocks is blocked,
+// a name lookup times out, and NetCtl gives an address of a network that is not there.
+bool ClosedNetwork() {
+	static const bool closed = [] {
+		const bool on = Config::NetworkLooksConnected();
+		if (on) {
+			Log::WriteToConsoleAndLog("network: the title is told it is connected; nothing leaves this PC (KYTY_NET_INTERNET=1 lets it out)\n");
+		}
+		return on;
 	}();
-	return isolate && !Config::IsNetworkConnected();
+	return closed;
 }
 
 static bool IsLoopbackHostAddr(const sockaddr_storage& addr) {
@@ -1250,11 +1350,13 @@ static bool IsAnyHostAddr(const sockaddr_storage& addr) {
 	return false;
 }
 
-static bool IsSocketPeerLoopback(NativeSocket socket) {
+// Whether what is sent on a socket without an address would leave this PC. A socket without a peer (never connected, or
+// the other side is gone) sends nothing anywhere: the host gives its own error for that, which the title may wait for.
+static bool HasOutsidePeer(NativeSocket socket) {
 	sockaddr_storage peer {};
 	SocketLength     peer_len = sizeof(peer);
 	return ::getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0 &&
-	       IsLoopbackHostAddr(peer);
+	       !IsLoopbackHostAddr(peer);
 }
 
 static bool IsLocalhostName(const char* hostname) {
@@ -1278,21 +1380,13 @@ static int ConvertHostSockaddr(const sockaddr_storage* addr, SocketLength addrle
 		return -1;
 	}
 
-	static constexpr uint32_t guest_addrlen = 16;
-	if (*out_len < guest_addrlen) {
-		*out_len               = guest_addrlen;
-		*Posix::GetErrorAddr() = Posix::POSIX_EINVAL;
-		return -1;
-	}
-
-	auto*       bytes = static_cast<uint8_t*>(out);
-	const auto* in    = reinterpret_cast<const sockaddr_in*>(addr);
-	std::memset(bytes, 0, guest_addrlen);
-	bytes[0] = static_cast<uint8_t>(guest_addrlen);
-	bytes[1] = 2;
+	uint8_t     bytes[GUEST_SOCKADDR_IN_SIZE] = {GUEST_SOCKADDR_IN_SIZE, 2};
+	const auto* in                            = reinterpret_cast<const sockaddr_in*>(addr);
 	std::memcpy(bytes + 2, &in->sin_port, sizeof(in->sin_port));
 	std::memcpy(bytes + 4, &in->sin_addr, sizeof(in->sin_addr));
-	*out_len = guest_addrlen;
+	// As much as there is room for: a PS5 (12.40) answers a datagram's 13 bytes and 4 bytes of its sender to a room of 4.
+	*out_len = std::min(*out_len, GUEST_SOCKADDR_IN_SIZE);
+	std::memcpy(out, bytes, *out_len);
 	return 0;
 }
 
@@ -1371,59 +1465,7 @@ static int AllocSocketFd(const std::shared_ptr<SocketTransport>& transport, bool
 }
 
 static int SelectSockets(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
-                         timeval* timeout,
-                         const std::vector<std::shared_ptr<SocketTransport>>& stream_reads) {
-#if defined(_WIN32)
-	if (!stream_reads.empty()) {
-		const auto requested_read   = *readfds;
-		const auto requested_write  = writefds != nullptr ? *writefds : fd_set {};
-		const auto requested_except = exceptfds != nullptr ? *exceptfds : fd_set {};
-		std::optional<std::chrono::steady_clock::time_point> deadline;
-		if (timeout != nullptr) {
-			deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout->tv_sec) +
-			           std::chrono::microseconds(timeout->tv_usec);
-		}
-		for (;;) {
-			*readfds = requested_read;
-			if (writefds != nullptr) {
-				*writefds = requested_write;
-			}
-			if (exceptfds != nullptr) {
-				*exceptfds = requested_except;
-			}
-			const bool ready = std::any_of(stream_reads.begin(), stream_reads.end(),
-			    [](const auto& transport) { return transport->HasPendingReceive(); });
-			// A concurrent peek can move native bytes into the guest buffer after this check.
-			// Bound native waits so both readiness sources are rechecked without holding receive locks.
-			auto wait = std::chrono::microseconds(ready ? 0 : 10'000);
-			if (deadline) {
-				const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
-				    *deadline - std::chrono::steady_clock::now());
-				wait = std::min(wait, std::max(remaining, std::chrono::microseconds::zero()));
-			}
-			timeval slice {};
-			slice.tv_usec = static_cast<long>(wait.count());
-			int result = ::select(nfds, readfds, writefds, exceptfds, &slice);
-			if (result < 0) {
-				return result;
-			}
-			for (const auto& transport: stream_reads) {
-				const auto socket = transport->socket.load();
-				if (socket == INVALID_NATIVE_SOCKET) {
-					WSASetLastError(WSAENOTSOCK);
-					return SOCKET_ERROR;
-				}
-				if (transport->HasPendingReceive() && !FD_ISSET(socket, readfds)) {
-					FD_SET(socket, readfds);
-					result++;
-				}
-			}
-			if (result != 0 || (deadline && std::chrono::steady_clock::now() >= *deadline)) {
-				return result;
-			}
-		}
-	}
-#endif
+                         timeval* timeout) {
 	return ::select(nfds, readfds, writefds, exceptfds, timeout);
 }
 
@@ -1455,8 +1497,6 @@ static void GuestFdSet(void* fds, int fd) {
 
 int KYTY_SYSV_ABI NetInit() {
 	PRINT_NAME();
-
-	EnsureSocketBackend();
 
 	return OK;
 }
@@ -1549,11 +1589,19 @@ int KYTY_SYSV_ABI NetResolverAbort(int rid, int flags) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostname,
-                                                      NetResolverInfo* info, int timeout, int retry,
-                                                      int flags) {
+// How the resolver's last lookup ended: 0 or the error the lookup returned (one title reads it, and looks at 0 or not 0).
+int KYTY_SYSV_ABI NetResolverGetError(int rid, int* result) {
 	PRINT_NAME();
 
+	if (result == nullptr) {
+		return NET_ERROR_EINVAL;
+	}
+
+	EXIT_IF(g_net == nullptr);
+	return g_net->ResolverGetError(rid, result) ? OK : NET_ERROR_EBADF;
+}
+
+static int ResolveIpv4(int rid, const char* hostname, NetResolverInfo* info, int timeout, int retry, int flags) {
 	LOGF("\t rid      = %d\n"
 	     "\t hostname = %s\n"
 	     "\t timeout  = %d\n"
@@ -1571,14 +1619,14 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 	}
 
 	*info = {};
-	if ((flags & 0x00010000) == 0 && NetInetPton(2, hostname, &info->addrs[0].addr) == 1) {
+	if ((flags & 0x00010000) == 0 && InetPton(2, hostname, &info->addrs[0].addr) == 1) {
 		info->addrs[0].af = 2;
 		info->records     = 1;
 		info->dns4records = 1;
 		return OK;
 	}
 
-	if (OfflineIsolated()) {
+	if (OutsideBlocked()) {
 		if (IsLocalhostName(hostname)) {
 			const uint32_t loopback = htonl(INADDR_LOOPBACK);
 			std::memcpy(&info->addrs[0].addr, &loopback, sizeof(info->addrs[0].addr));
@@ -1587,12 +1635,8 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 			info->dns4records = 1;
 			return OK;
 		}
-		LOGF("\t blocked DNS lookup for '%s' while offline\n", hostname);
-		return NET_ERROR_ENETDOWN;
-	}
-
-	if (!EnsureSocketBackend()) {
-		return NET_ERROR_ENETDOWN;
+		LogBlocked("the lookup of", hostname);
+		return ClosedNetwork() ? NET_ERROR_RESOLVER_ETIMEDOUT : NET_ERROR_ENETDOWN;
 	}
 
 	addrinfo hints {};
@@ -1631,6 +1675,17 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 	return info->records > 0 ? OK : NET_ERROR_RESOLVER_ENORECORD;
 }
 
+int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostname,
+                                                      NetResolverInfo* info, int timeout, int retry,
+                                                      int flags) {
+	PRINT_NAME();
+
+	const int result = ResolveIpv4(rid, hostname, info, timeout, retry, flags);
+	EXIT_IF(g_net == nullptr);
+	g_net->ResolverSetError(rid, result);
+	return result;
+}
+
 int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout,
                                        int retry, int flags) {
 	PRINT_NAME();
@@ -1648,9 +1703,7 @@ int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr
 	return ret;
 }
 
-int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
-	PRINT_NAME();
-
+int InetPton(int af, const char* src, void* dst) {
 	if (src == nullptr || dst == nullptr) {
 		return NET_ERROR_EINVAL;
 	}
@@ -1662,12 +1715,28 @@ int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
 
 	LOGF("\t src = %.46s\n", src);
 
-#if defined(_WIN32)
-	const int result = ::InetPtonA(host_family, src, dst);
-#else
 	const int result = ::inet_pton(host_family, src, dst);
-#endif
 	return result < 0 ? NET_ERROR_EINVAL : result;
+}
+
+// Two things a PS5 (12.40) does here: blanks behind an IPv4 address are let pass, and the output may be missing.
+int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
+	PRINT_NAME();
+
+	if (src == nullptr) {
+		return NET_ERROR_EINVAL;
+	}
+	constexpr int GUEST_AF_INET = 2;
+	std::string   text(src);
+	if (af == GUEST_AF_INET) {
+		text.erase(text.find_last_not_of(' ') + 1);
+	}
+	uint8_t   address[16] = {};
+	const int result      = InetPton(af, text.c_str(), address);
+	if (result == 1 && dst != nullptr) {
+		std::memcpy(dst, address, af == GUEST_AF_INET ? 4 : sizeof(address));
+	}
+	return result;
 }
 
 const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32_t size) {
@@ -1677,20 +1746,15 @@ const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32
 		return nullptr;
 	}
 
-	if (af != 2 && af != 28) {
+	// The guest's number for IPv6 is not the host's.
+	const int host_family = ConvertFamily(af);
+	if (host_family < 0) {
 		return nullptr;
 	}
 
-#if defined(_WIN32)
-	const int win_af = (af == 28 ? AF_INET6 : AF_INET);
-	if (::InetNtopA(win_af, const_cast<void*>(src), dst, size) == nullptr) {
+	if (::inet_ntop(host_family, src, dst, size) == nullptr) {
 		return nullptr;
 	}
-#else
-	if (::inet_ntop(af, src, dst, size) == nullptr) {
-		return nullptr;
-	}
-#endif
 
 	return dst;
 }
@@ -1854,7 +1918,6 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 	FD_ZERO(&host_except);
 
 	std::vector<HostRegistration> host_registrations;
-	std::vector<std::shared_ptr<SocketTransport>> stream_reads;
 	host_registrations.reserve(registrations.size());
 	int host_nfds = 0;
 	for (const auto& registration: registrations) {
@@ -1863,23 +1926,12 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 		if (!GetSocketBackend(registration.id, &socket, &state)) {
 			continue;
 		}
-#if defined(_WIN32)
-		if (host_registrations.size() >= FD_SETSIZE) {
-			return SetGuestSocketError(Posix::POSIX_EINVAL);
-		}
-#else
 		if (socket >= FD_SETSIZE) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
 		}
 		host_nfds = std::max(host_nfds, socket + 1);
-#endif
 		if ((registration.event.events & EPOLL_IN) != 0) {
 			FD_SET(socket, &host_read);
-#if defined(_WIN32)
-			if (state.transport->type == SOCK_STREAM) {
-				stream_reads.push_back(state.transport);
-			}
-#endif
 		}
 		if ((registration.event.events & EPOLL_OUT) != 0) {
 			FD_SET(socket, &host_write);
@@ -1900,7 +1952,7 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 		host_timeout_ptr     = &host_timeout;
 	}
 	const int result = SelectSockets(host_nfds, &host_read, &host_write, &host_except,
-	                                 host_timeout_ptr, stream_reads);
+	                                 host_timeout_ptr);
 	if (result < 0) {
 		return SetHostSocketError();
 	}
@@ -1967,10 +2019,6 @@ int KYTY_SYSV_ABI SocketClose(int s) {
 	RemoveSocketFromEpolls(s);
 
 	bool close_transport = slot.transport.use_count() == 1;
-#if defined(_WIN32)
-	// Retained receive/readiness state must not defer native TCP close cancellation.
-	close_transport |= !slot.p2p && slot.transport->type == SOCK_STREAM;
-#endif
 	if (close_transport && slot.transport->Close() != 0) {
 		return NET_ERROR_EBADF;
 	}
@@ -1985,10 +2033,6 @@ int KYTY_SYSV_ABI Socket(int family, int type, int protocol) {
 	     "\t type     = %d\n"
 	     "\t protocol = %d\n",
 	     family, type, protocol);
-
-	if (!EnsureSocketBackend()) {
-		return SetGuestSocketError(Posix::POSIX_ENETDOWN);
-	}
 
 	const int host_family = ConvertFamily(family);
 	if (host_family < 0) {
@@ -2009,12 +2053,7 @@ int KYTY_SYSV_ABI Socket(int family, int type, int protocol) {
 	auto transport = std::make_shared<SocketTransport>(socket, p2p ? SOCK_DGRAM : type);
 	if (p2p) {
 		// Logical sockets keep their own blocking mode; the shared transport never blocks.
-#if defined(_WIN32)
-		u_long    enabled = 1;
-		const int result  = ioctlsocket(socket, FIONBIO, &enabled);
-#else
 		const int result = ::fcntl(socket, F_SETFL, O_NONBLOCK);
-#endif
 		if (result != 0) {
 			return SetHostSocketError();
 		}
@@ -2052,13 +2091,13 @@ int KYTY_SYSV_ABI Bind(int s, const void* addr, uint32_t addrlen) {
 		return -1;
 	}
 
-	if (OfflineIsolated() && !IsLoopbackHostAddr(host_addr)) {
+	if (OutsideBlocked() && !IsLoopbackHostAddr(host_addr)) {
 		if (IsAnyHostAddr(host_addr)) {
 			auto* in            = reinterpret_cast<sockaddr_in*>(&host_addr);
 			in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 			LOGF("\t constrained wildcard bind to loopback while offline\n");
 		} else {
-			LOGF("\t blocked non-loopback bind while offline\n");
+			LogBlocked("listening on", HostAddrText(host_addr));
 			return SetGuestSocketError(Posix::POSIX_ENETDOWN);
 		}
 	}
@@ -2153,8 +2192,8 @@ int KYTY_SYSV_ABI Connect(int s, const void* addr, uint32_t addrlen) {
 		return -1;
 	}
 
-	if (OfflineIsolated() && !IsLoopbackHostAddr(host_addr)) {
-		LOGF("\t blocked non-loopback connect while offline\n");
+	if (OutsideBlocked() && !IsLoopbackHostAddr(host_addr)) {
+		LogBlocked("a connection to", HostAddrText(host_addr));
 		return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 	}
 
@@ -2248,11 +2287,6 @@ int KYTY_SYSV_ABI Shutdown(int s, int how) {
 	if (::shutdown(socket, how) != 0) {
 		return SetHostSocketError();
 	}
-#if defined(_WIN32)
-	if (how == SD_RECEIVE || how == SD_BOTH) {
-		transport->receive_shutdown.store(true, std::memory_order_relaxed);
-	}
-#endif
 	return 0;
 }
 
@@ -2280,7 +2314,7 @@ int KYTY_SYSV_ABI Getsockname(int s, void* addr, uint32_t* addrlen) {
 	}
 
 	const int result = ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen);
-	if (result == 0 && state.p2p) {
+	if (result == 0 && state.p2p && *addrlen >= 8 + sizeof(uint16_t)) {
 		std::memcpy(static_cast<uint8_t*>(addr) + 8, &state.p2p->virtual_port, sizeof(uint16_t));
 	}
 	return result;
@@ -2308,22 +2342,10 @@ int KYTY_SYSV_ABI Getpeername(int s, void* addr, uint32_t* addrlen) {
 		return SetHostSocketError();
 	}
 
-	// Like FreeBSD, copy out at most the caller's capacity and write back the truncated length.
-	uint8_t  guest_addr[16] = {};
-	uint32_t guest_addrlen  = sizeof(guest_addr);
-	if (ConvertHostSockaddr(&host_addr, host_addrlen, guest_addr, &guest_addrlen) != 0) {
-		return -1;
+	if (*addrlen == 0) {
+		return 0; // (no room, and then the address may be null)
 	}
-
-	const uint32_t len = std::min<uint32_t>(*addrlen, guest_addrlen);
-	if (len != 0) {
-		if (addr == nullptr) {
-			return SetGuestSocketError(Posix::POSIX_EFAULT);
-		}
-		std::memcpy(addr, guest_addr, len);
-	}
-	*addrlen = len;
-	return 0;
+	return ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen);
 }
 
 int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
@@ -2361,11 +2383,7 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 	if (optname < 0) {
 		return SetGuestSocketError(Posix::POSIX_ENOPROTOOPT);
 	}
-#if defined(_WIN32)
-	DWORD timeout {};
-#else
 	timeval timeout {};
-#endif
 	SocketLength len = static_cast<SocketLength>(*optlen);
 	void*        value = optval;
 	if (send_timeout) {
@@ -2380,11 +2398,7 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 		return SetHostSocketError();
 	}
 	if (send_timeout) {
-#if defined(_WIN32)
-		const int64_t usec = static_cast<int64_t>(timeout) * 1000;
-#else
 		const int64_t usec = static_cast<int64_t>(timeout.tv_sec) * 1'000'000 + timeout.tv_usec;
-#endif
 		const int guest_timeout =
 		    static_cast<int>(std::min<int64_t>(usec, std::numeric_limits<int>::max()));
 		std::memcpy(optval, &guest_timeout, sizeof(guest_timeout));
@@ -2441,7 +2455,6 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 		return 0;
 	}
 
-#if defined(__linux__)
 	if (level == 0xffff && optname == 0x10000) {
 		if (optlen != sizeof(int)) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
@@ -2451,21 +2464,15 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 		// Native sends preserve 255.255.255.255 without changing broadcast permission.
 		return enabled != 0 ? 0 : SetGuestSocketError(Posix::POSIX_ENOPROTOOPT);
 	}
-#endif
 
 	constexpr int ORBIS_SO_NBIO = 0x1200;
 	if (ConvertSocketOptionLevel(level) == SOL_SOCKET && optname == ORBIS_SO_NBIO &&
 	    optlen >= sizeof(int)) {
 		const bool enabled = *static_cast<const int*>(optval) != 0;
-#if defined(_WIN32)
-		u_long     mode   = enabled ? 1 : 0;
-		const bool failed = ioctlsocket(socket, FIONBIO, &mode) == SOCKET_ERROR;
-#else
 		const int  flags = ::fcntl(socket, F_GETFL, 0);
 		const bool failed =
 		    flags < 0 ||
 		    ::fcntl(socket, F_SETFL, enabled ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) != 0;
-#endif
 		return failed ? SetHostSocketError() : 0;
 	}
 	const bool send_timeout = (level == 0xffff && optname == 0x1105);
@@ -2473,11 +2480,7 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 	if (optname < 0) {
 		return SetGuestSocketError(Posix::POSIX_ENOPROTOOPT);
 	}
-#if defined(_WIN32)
-	DWORD timeout {};
-#else
 	timeval timeout {};
-#endif
 	if (send_timeout) {
 		if (optlen != sizeof(int)) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
@@ -2485,12 +2488,8 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 		int usec = 0;
 		std::memcpy(&usec, optval, sizeof(usec));
 		usec = std::max(usec, 0);
-#if defined(_WIN32)
-		timeout = static_cast<DWORD>((static_cast<int64_t>(usec) + 999) / 1000);
-#else
 		timeout.tv_sec  = usec / 1'000'000;
 		timeout.tv_usec = usec % 1'000'000;
-#endif
 		optval = &timeout;
 		optlen = sizeof(timeout);
 	}
@@ -2538,7 +2537,7 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
 	int64_t result = 0;
 	if (addr == nullptr) {
-		if (OfflineIsolated() && !IsSocketPeerLoopback(socket)) {
+		if (OutsideBlocked() && HasOutsidePeer(socket)) {
 			LOGF("\t blocked non-loopback send while offline\n");
 			return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 		}
@@ -2549,8 +2548,8 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 		if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 			return -1;
 		}
-		if (OfflineIsolated() && !IsLoopbackHostAddr(host_addr)) {
-			LOGF("\t blocked non-loopback sendto while offline\n");
+		if (OutsideBlocked() && !IsLoopbackHostAddr(host_addr)) {
+			LogBlocked("a datagram to", HostAddrText(host_addr));
 			return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 		}
 		result = ::sendto(socket, static_cast<const char*>(buf), host_len, host_flags,
@@ -2562,77 +2561,6 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 
 	return result;
 }
-
-#if defined(_WIN32)
-static int ReceiveStream(SocketTransport& transport, char* output, int length, int flags,
-                         bool dontwait) {
-	std::unique_lock lock(transport.receive_mutex, std::defer_lock);
-	if (dontwait) {
-		if (!lock.try_lock()) {
-			return SetGuestSocketError(Posix::POSIX_EWOULDBLOCK);
-		}
-	} else {
-		lock.lock();
-	}
-	if (transport.receive_shutdown.load(std::memory_order_relaxed)) {
-		return SetGuestSocketError(Posix::POSIX_ESHUTDOWN);
-	}
-	auto&           buffered = transport.receive_buffer;
-	const bool      peek     = (flags & MSG_PEEK) != 0;
-	const bool      waitall  = (flags & MSG_WAITALL) != 0;
-	int             copied   = static_cast<int>(std::min<size_t>(buffered.size(), length));
-	if (copied != 0) {
-		std::memcpy(output, buffered.data(), copied);
-		if (!peek) {
-			buffered.erase(buffered.begin(), buffered.begin() + copied);
-			transport.buffered_bytes.store(buffered.size(), std::memory_order_relaxed);
-		}
-	}
-	if (copied == length || (copied != 0 && !waitall)) {
-		return copied;
-	}
-
-	// Winsock rejects PEEK | WAITALL. Consume into transport-owned storage when peeking,
-	// and let ordinary recv report EOF, timeouts, or nonblocking partial progress.
-	flags &= ~(MSG_PEEK | MSG_WAITALL);
-	do {
-		if (transport.receive_shutdown.load(std::memory_order_relaxed)) {
-			return copied != 0 ? copied : SetGuestSocketError(Posix::POSIX_ESHUTDOWN);
-		}
-		const auto socket = transport.socket.load();
-		if (dontwait) {
-			fd_set readable {};
-			FD_SET(socket, &readable);
-			timeval immediate {};
-			const int ready = ::select(0, &readable, nullptr, nullptr, &immediate);
-			if (ready <= 0) {
-				return copied != 0 ? copied : (ready < 0 ? SetHostSocketError() :
-				    SetGuestSocketError(Posix::POSIX_EWOULDBLOCK));
-			}
-		}
-		const auto previous_size = buffered.size();
-		const int  requested     = peek ? std::min(length - copied, 64 * 1024) : length - copied;
-		char*      destination   = output + copied;
-		if (peek) {
-			buffered.resize(previous_size + requested);
-			destination = buffered.data() + previous_size;
-		}
-		const int received = ::recv(socket, destination, requested, flags);
-		if (peek) {
-			if (received > 0) {
-				std::memcpy(output + copied, destination, received);
-			}
-			buffered.resize(previous_size + std::max(received, 0));
-			transport.buffered_bytes.store(buffered.size(), std::memory_order_relaxed);
-		}
-		if (received <= 0) {
-			return copied != 0 || received == 0 ? copied : SetHostSocketError();
-		}
-		copied += received;
-	} while (waitall && copied < length);
-	return copied;
-}
-#endif
 
 int64_t KYTY_SYSV_ABI Recv(int s, void* buf, uint64_t len, int flags) {
 	return Recvfrom(s, buf, len, flags, nullptr, nullptr);
@@ -2672,11 +2600,7 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 		}
 		char pending;
 		if (::recv(socket, &pending, sizeof(pending), MSG_PEEK) < 0) {
-			SetHostSocketError();
-			// Winsock reports a peeked datagram's truncation as EMSGSIZE.
-			if (*Posix::GetErrorAddr() != Posix::POSIX_EMSGSIZE) {
-				return -1;
-			}
+			return SetHostSocketError();
 		}
 		// Pending UDPP2P packets still require framing and optional decryption.
 		return SetGuestSocketError(Posix::POSIX_EOPNOTSUPP);
@@ -2687,19 +2611,6 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 	sockaddr_storage host_addr {};
 	SocketLength     host_addrlen = sizeof(host_addr);
 	int64_t          result       = 0;
-#if defined(_WIN32)
-	if (state.transport->type == SOCK_STREAM) {
-		if (addr != nullptr &&
-		    ::getpeername(socket, reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen) != 0) {
-			return SetHostSocketError();
-		}
-		result = ReceiveStream(*state.transport, static_cast<char*>(buf), host_len, host_flags,
-		                       (flags & 0x80) != 0);
-		if (result < 0) {
-			return result;
-		}
-	} else
-#endif
 	{
 		state.transport.reset();
 		if (addr == nullptr) {
@@ -2709,12 +2620,6 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 			                    reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
 		}
 	}
-#if defined(_WIN32)
-	if (result < 0 && WSAGetLastError() == WSAEMSGSIZE) {
-		// Winsock copied the datagram prefix; POSIX reports its length as success.
-		result = host_len;
-	}
-#endif
 	if (result < 0) {
 		return SetHostSocketError();
 	}
@@ -2764,7 +2669,6 @@ int KYTY_SYSV_ABI Select(int nfds, void* readfds, void* writefds, void* exceptfd
 	FD_ZERO(&host_except);
 
 	std::vector<std::pair<int, NativeSocket>> descriptors;
-	std::vector<std::shared_ptr<SocketTransport>> stream_reads;
 	std::vector<std::pair<void*, int>> ready_files;
 	int host_nfds = 0;
 	for (int fd = 0; fd < nfds; fd++) {
@@ -2784,36 +2688,19 @@ int KYTY_SYSV_ABI Select(int nfds, void* readfds, void* writefds, void* exceptfd
 			}
 			continue;
 		}
-		NativeSocket                    socket = INVALID_NATIVE_SOCKET;
-		std::shared_ptr<SocketTransport> transport;
-#if !defined(_WIN32)
+		NativeSocket socket = INVALID_NATIVE_SOCKET;
 		if (fd < 3) {
 			socket = fd;
-		} else
-#endif
-		if (!GetSocketBackend(fd, &socket, nullptr, &transport)) {
+		} else if (!GetSocketBackend(fd, &socket)) {
 			return -1;
 		}
-#if defined(_WIN32)
-		if ((read && host_read.fd_count == FD_SETSIZE) ||
-		    (write && host_write.fd_count == FD_SETSIZE) ||
-		    (except && host_except.fd_count == FD_SETSIZE)) {
-			return SetGuestSocketError(Posix::POSIX_EINVAL);
-		}
-#else
 		if (socket >= FD_SETSIZE) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
 		}
 		host_nfds = std::max(host_nfds, socket + 1);
-#endif
 		descriptors.emplace_back(fd, socket);
 		if (read) {
 			FD_SET(socket, &host_read);
-#if defined(_WIN32)
-			if (transport->type == SOCK_STREAM) {
-				stream_reads.push_back(std::move(transport));
-			}
-#endif
 		}
 		if (write) {
 			FD_SET(socket, &host_write);
@@ -2841,17 +2728,10 @@ int KYTY_SYSV_ABI Select(int nfds, void* readfds, void* writefds, void* exceptfd
 	}
 
 	int result = 0;
-#if defined(_WIN32)
-	if (descriptors.empty()) {
-		Sleep(host_timeout_ptr == nullptr ? INFINITE :
-		      static_cast<DWORD>(host_timeout.tv_sec * 1000 + host_timeout.tv_usec / 1000));
-	} else
-#endif
 	{
 		result = SelectSockets(host_nfds, readfds != nullptr ? &host_read : nullptr,
 		                       writefds != nullptr ? &host_write : nullptr,
-		                       exceptfds != nullptr ? &host_except : nullptr, host_timeout_ptr,
-		                       stream_reads);
+		                       exceptfds != nullptr ? &host_except : nullptr, host_timeout_ptr);
 		if (result < 0) {
 			return SetHostSocketError();
 		}
@@ -2987,10 +2867,24 @@ int KYTY_SYSV_ABI SslGetMemoryPoolStats(int ssl_ctx_id, Net::NetMemoryPoolStats*
 namespace Http {
 
 struct HttpEpoll {
-	Network::Id http_ctx_id = Network::Id(0);
-	Network::Id request_id  = Network::Id(0);
-	void*       user_arg    = nullptr;
+	struct Entry {
+		Network::Id request_id;
+		void*       user_arg;
+	};
+	Network::Id        http_ctx_id = Network::Id(0);
+	std::vector<Entry> entries;
 };
+
+// Guards g_epolls and the entries of each.
+static std::mutex              g_epoll_mutex;
+static std::vector<HttpEpoll*> g_epolls;
+
+static void RemoveFromEpolls(int request_id) {
+	std::scoped_lock lock(g_epoll_mutex);
+	for (auto* epoll: g_epolls) {
+		std::erase_if(epoll->entries, [&](const auto& e) { return e.request_id.ToInt() == request_id; });
+	}
+}
 
 struct HttpNBEvent {
 	uint32_t events       = 0;
@@ -3271,7 +3165,7 @@ int KYTY_SYSV_ABI HttpSetInflateGZIPEnabled(int id, int is_enable) {
 	     "\t is_enable = %d\n",
 	     id, is_enable);
 
-	return HttpCheckBase(id);
+	return g_net->HttpSetInflate(Network::Id(id), is_enable != 0) ? OK : HTTP_ERROR_INVALID_ID;
 }
 
 int KYTY_SYSV_ABI HttpSetChunkedTransferEnabled(int id, int is_enabled) {
@@ -3404,6 +3298,9 @@ int KYTY_SYSV_ABI HttpCreateEpoll(int http_ctx_id, HttpEpollHandle* eh) {
 
 	(*eh)->http_ctx_id = Network::Id(http_ctx_id);
 
+	std::scoped_lock lock(g_epoll_mutex);
+	g_epolls.push_back(*eh);
+
 	return OK;
 }
 
@@ -3418,6 +3315,10 @@ int KYTY_SYSV_ABI HttpDestroyEpoll(int http_ctx_id, HttpEpollHandle eh) {
 
 	EXIT_NOT_IMPLEMENTED(!g_net->HttpValid(Network::Id(http_ctx_id)));
 
+	{
+		std::scoped_lock lock(g_epoll_mutex);
+		std::erase(g_epolls, eh);
+	}
 	delete eh;
 
 	return OK;
@@ -3432,8 +3333,9 @@ int KYTY_SYSV_ABI HttpSetEpoll(int id, HttpEpollHandle eh, void* user_arg) {
 
 	EXIT_NOT_IMPLEMENTED(!g_net->HttpValidRequest(Network::Id(id)));
 
-	eh->request_id = Network::Id(id);
-	eh->user_arg   = user_arg;
+	RemoveFromEpolls(id);
+	std::scoped_lock lock(g_epoll_mutex);
+	eh->entries.push_back({Network::Id(id), user_arg});
 
 	return OK;
 }
@@ -3445,21 +3347,35 @@ int KYTY_SYSV_ABI HttpUnsetEpoll(int id) {
 
 	EXIT_NOT_IMPLEMENTED(!g_net->HttpValidRequest(Network::Id(id)));
 
+	RemoveFromEpolls(id);
+
 	return OK;
 }
 
-int KYTY_SYSV_ABI HttpSendRequest(int request_id, const void* /*post_data*/, size_t /*size*/) {
+int KYTY_SYSV_ABI HttpSendRequest(int request_id, const void* post_data, size_t size) {
 	PRINT_NAME();
 
 	LOGF("\t request_id = %d\n", request_id);
 
 	EXIT_IF(g_net == nullptr);
 
-	if (!g_net->HttpMarkRequestSent(Network::Id(request_id), HTTP_ERROR_TIMEOUT)) {
-		return HTTP_ERROR_INVALID_ID;
+	return g_net->HttpSendRequest(Network::Id(request_id), post_data, size);
+}
+
+int KYTY_SYSV_ABI HttpReadData(int request_id, void* data, size_t size) {
+	PRINT_NAME();
+
+	LOGF("\t request_id = %d\n"
+	     "\t size       = %" PRIu64 "\n",
+	     request_id, static_cast<uint64_t>(size));
+
+	EXIT_IF(g_net == nullptr);
+
+	if (data == nullptr || size == 0) {
+		return HTTP_ERROR_INVALID_VALUE;
 	}
 
-	return HTTP_ERROR_TIMEOUT;
+	return g_net->HttpReadData(Network::Id(request_id), data, size);
 }
 
 int KYTY_SYSV_ABI HttpAbortRequest(int request_id) {
@@ -3469,7 +3385,7 @@ int KYTY_SYSV_ABI HttpAbortRequest(int request_id) {
 
 	EXIT_IF(g_net == nullptr);
 
-	if (!g_net->HttpValidRequest(Network::Id(request_id))) {
+	if (!g_net->HttpAbortRequest(Network::Id(request_id))) {
 		return HTTP_ERROR_INVALID_ID;
 	}
 
@@ -3492,7 +3408,38 @@ int KYTY_SYSV_ABI HttpWaitRequest(HttpEpollHandle eh, HttpNBEvent* nbev, int max
 		return HTTP_ERROR_INVALID_VALUE;
 	}
 
-	return 0;
+	// An answer can be read (IN) until the title read it to the end; a request that failed has an error of its socket.
+	constexpr uint32_t event_in = 0x1, event_socket_error = 0x8;
+	const auto         start = std::chrono::steady_clock::now();
+	for (;;) {
+		std::vector<HttpEpoll::Entry> entries;
+		{
+			std::scoped_lock lock(g_epoll_mutex);
+			entries = eh->entries;
+		}
+		std::shared_ptr<Web::Call> pending;
+		int                        events = 0;
+		for (const auto& entry: entries) {
+			bool       finished = false;
+			const auto call     = g_net->HttpGetCall(entry.request_id, &finished);
+			if (!call || finished) {
+				continue;
+			}
+			if (!call->Done()) {
+				pending = call;
+			} else if (events < maxevents) {
+				const bool failed = call->Get().failure != Web::Failure::None;
+				nbev[events++]    = {failed ? event_socket_error : event_in, 0, entry.request_id.ToInt(), entry.user_arg};
+			}
+		}
+		const auto passed =
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+		if (events != 0 || !pending || (timeout >= 0 && passed >= timeout)) {
+			return events;
+		}
+		// In short steps, as another of the requests can be answered first.
+		pending->Wait(timeout < 0 ? 5000 : std::min<int64_t>(5000, timeout - passed));
+	}
 }
 
 int KYTY_SYSV_ABI HttpGetStatusCode(int request_id, int* status_code) {
@@ -3775,6 +3722,7 @@ constexpr int NET_CTL_ERROR_INVALID_CODE  = -2143215354; /* 0x80412106 */
 constexpr int NET_CTL_ERROR_INVALID_ADDR  = -2143215353; /* 0x80412107 */
 constexpr int NET_CTL_ERROR_NOT_CONNECTED = -2143215352; /* 0x80412108 */
 constexpr int NET_CTL_ERROR_INVALID_TYPE  = -2143215345; /* 0x8041210f */
+constexpr int NET_CTL_ERROR_INVALID_SIZE  = -2143215343; /* 0x80412111 */
 
 struct NetInAddr {
 	uint32_t s_addr = 0;
@@ -3844,91 +3792,21 @@ static void CopyIpv4String(char* dst, size_t dst_size, const sockaddr* addr) {
 	inet_ntop(AF_INET, &in->sin_addr, dst, static_cast<socklen_t>(dst_size));
 }
 
-#if defined(_WIN32)
-static void CopyIpv4Netmask(char* dst, size_t dst_size, uint8_t prefix_len) {
-	if (dst == nullptr || dst_size == 0 || prefix_len > 32) {
-		return;
-	}
-
-	const uint32_t mask = (prefix_len == 0 ? 0 : (0xffffffffu << (32u - prefix_len)));
-	in_addr        in {};
-	in.S_un.S_addr = htonl(mask);
-	inet_ntop(AF_INET, &in, dst, static_cast<socklen_t>(dst_size));
-}
-#endif
-
 static HostNetworkInfo QueryHostNetworkInfo() {
 	HostNetworkInfo info;
-	if (Net::OfflineIsolated()) {
+	if (Net::ClosedNetwork()) {
+		// Addresses kept for documentation (RFC 5737) and a locally administered card: none of this PC's own.
+		info.connected  = true;
+		info.ether_addr = {{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}};
+		std::snprintf(info.ip_address, sizeof(info.ip_address), "192.0.2.2");
+		std::snprintf(info.netmask, sizeof(info.netmask), "255.255.255.0");
+		std::snprintf(info.default_route, sizeof(info.default_route), "192.0.2.1");
+		std::snprintf(info.primary_dns, sizeof(info.primary_dns), "192.0.2.1");
 		return info;
 	}
-#if defined(_WIN32)
-	ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS;
-	ULONG size  = 0;
-	auto  ret   = GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &size);
-	if (ret != ERROR_BUFFER_OVERFLOW || size == 0) {
+	if (Net::OutsideBlocked()) {
 		return info;
 	}
-
-	std::vector<uint8_t> buffer(size);
-	auto*                adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-	ret = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
-	if (ret != NO_ERROR) {
-		return info;
-	}
-
-	for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
-		if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
-		    adapter->IfType == IF_TYPE_TUNNEL) {
-			continue;
-		}
-
-		for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr;
-		     unicast       = unicast->Next) {
-			const auto* addr = unicast->Address.lpSockaddr;
-			if (addr == nullptr) {
-				continue;
-			}
-			if (addr->sa_family == AF_INET) {
-				const auto* in = reinterpret_cast<const sockaddr_in*>(addr);
-				const auto  ip = ntohl(in->sin_addr.S_un.S_addr);
-				if ((ip & 0xff000000u) != 0x7f000000u && ip != 0) {
-					info.connected = true;
-					info.wireless  = (adapter->IfType == IF_TYPE_IEEE80211);
-					if (adapter->PhysicalAddressLength >= sizeof(info.ether_addr.data)) {
-						std::memcpy(info.ether_addr.data, adapter->PhysicalAddress,
-						            sizeof(info.ether_addr.data));
-					}
-					CopyIpv4String(info.ip_address, sizeof(info.ip_address), addr);
-					CopyIpv4Netmask(info.netmask, sizeof(info.netmask),
-					                unicast->OnLinkPrefixLength);
-					if (adapter->FirstGatewayAddress != nullptr) {
-						CopyIpv4String(info.default_route, sizeof(info.default_route),
-						               adapter->FirstGatewayAddress->Address.lpSockaddr);
-					}
-					int dns_index = 0;
-					for (auto* dns = adapter->FirstDnsServerAddress; dns != nullptr;
-					     dns       = dns->Next) {
-						if (dns->Address.lpSockaddr != nullptr &&
-						    dns->Address.lpSockaddr->sa_family == AF_INET) {
-							CopyIpv4String(dns_index == 0 ? info.primary_dns : info.secondary_dns,
-							               dns_index == 0 ? sizeof(info.primary_dns)
-							                              : sizeof(info.secondary_dns),
-							               dns->Address.lpSockaddr);
-							dns_index++;
-							if (dns_index >= 2) {
-								break;
-							}
-						}
-					}
-					return info;
-				}
-			}
-		}
-	}
-
-	return info;
-#else
 	ifaddrs* addresses = nullptr;
 	if (getifaddrs(&addresses) != 0) {
 		return info;
@@ -3983,11 +3861,10 @@ static HostNetworkInfo QueryHostNetworkInfo() {
 	}
 	freeifaddrs(addresses);
 	return info;
-#endif
 }
 
 static bool NetCtlConnected() {
-	return Config::IsNetworkConnected() && QueryHostNetworkInfo().connected;
+	return Net::ClosedNetwork() || (Config::IsNetworkConnected() && QueryHostNetworkInfo().connected);
 }
 
 int KYTY_SYSV_ABI NetCtlInit() {
@@ -4009,8 +3886,13 @@ void KYTY_SYSV_ABI NetCtlTerm() {
 int KYTY_SYSV_ABI NetCtlGetNatInfo(NetCtlNatInfo* nat_info) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(nat_info == nullptr);
-	EXIT_NOT_IMPLEMENTED(nat_info->size != sizeof(NetCtlNatInfo));
+	// A PS5 (11.60, 12.40) answers these two with an error and leaves the record as it is.
+	if (nat_info == nullptr) {
+		return NET_CTL_ERROR_INVALID_ADDR;
+	}
+	if (nat_info->size != sizeof(NetCtlNatInfo)) {
+		return NET_CTL_ERROR_INVALID_SIZE;
+	}
 
 	nat_info->stunStatus        = 0;
 	nat_info->natType           = 0;
@@ -4110,9 +3992,8 @@ int KYTY_SYSV_ABI NetCtlGetResult(int event_type, int* error_code) {
 	LOGF("\t event_type = %d\n", event_type);
 
 	switch (event_type) {
-		case NET_CTL_EVENT_DISCONNECTED:
-		case 2:
-		case NET_CTL_EVENT_IPOBTAINED: *error_code = OK; break;
+		// Only a disconnect has a result to ask for (PS5 12.40).
+		case NET_CTL_EVENT_DISCONNECTED: *error_code = OK; break;
 		default: return NET_CTL_ERROR_INVALID_TYPE;
 	}
 
@@ -4128,7 +4009,7 @@ int KYTY_SYSV_ABI NetCtlGetInfo(int code, NetCtlInfo* info) {
 	if (code < 1 || code > 21) {
 		return NET_CTL_ERROR_INVALID_CODE;
 	}
-	if (!Config::IsNetworkConnected()) {
+	if (!Config::IsNetworkConnected() && !Net::ClosedNetwork()) {
 		return NET_CTL_ERROR_NOT_CONNECTED;
 	}
 	const auto host = QueryHostNetworkInfo();

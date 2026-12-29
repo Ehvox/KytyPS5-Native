@@ -58,10 +58,12 @@ const TARGETS: [string, string][] = [
   ["Down", "D-pad down"],
   ["Left", "D-pad left"],
   ["Right", "D-pad right"],
+  ["GyroToggle", "Tilt with right stick"],
 ];
 const targetName = (t: string) => TARGETS.find(([v]) => v === t)?.[1] ?? t;
 
-// What a control gives without a line in the layer shown, named as the Home menu names it.
+// What a control gives without a line in the layer shown, worded as in the Home menu. Default stays unnamed here: this
+// page edits a kind of controller, and what the default does depends on the one connected.
 function under(p: GamePad, source: string, title: boolean): string {
   if (title && p.shipped[source]) return `Game default: ${targetName(p.shipped[source])}`;
   if (title && p.every[source]) return `All games: ${targetName(p.every[source])}`;
@@ -116,8 +118,8 @@ export function ControllersTab({ game }: { game: GameInfo }) {
           label="Applies to"
           description={
             title
-              ? "A line for this game wins over the game's default and the one for all games; Default brings those back"
-              : "Every game without a line of its own"
+              ? "What is set for this game is used instead of the setting for all games. Default goes back to that"
+              : "Every game without a setting of its own"
           }
           rgOptions={[
             { data: "game", label: `This game (${game.title_id})` },
@@ -130,7 +132,7 @@ export function ControllersTab({ game }: { game: GameInfo }) {
       </DialogControlsSection>
       <DialogControlsSection>
         <DialogControlsSectionHeader>{kindName(p.kind)}</DialogControlsSectionHeader>
-        {settingsOf(p.kind).map((s) => {
+        {settingsOf(p.kind, data.shaping, { ...p.values, ...p.game_values }).map((s) => {
           const every = p.values[s.key] ?? "";
           const mine = p.game_values[s.key] ?? "";
           // This game, with a Kyty that reads strengths per game: its own line over the one for all games.
@@ -174,38 +176,40 @@ export function ControllersTab({ game }: { game: GameInfo }) {
           );
         })}
       </DialogControlsSection>
-      <DialogControlsSection>
-        <DialogControlsSectionHeader>{title ? "Button mapping for this game" : "Button mapping for all games"}</DialogControlsSectionHeader>
-        {SOURCES.map(([source, label]) => {
-          const value = layer[source] ?? "";
-          const opts = value && !TARGETS.some(([v]) => v === value) ? [...TARGETS, [value, `${value} (set by hand)`] as [string, string]] : TARGETS;
-          return (
-            <DropdownItem
-              key={source}
-              label={label}
-              rgOptions={[{ data: "", label: under(p, source, title) }, ...opts.map(([data, l]) => ({ data, label: l }))]}
-              selectedOption={value}
-              disabled={off}
-              onChange={(o) => mapping(source, o.data || null)}
-            />
-          );
-        })}
-        {own > 0 && (
+      {p.kind !== "headset" && ( // (Kyty has no mapping for a headset's controllers)
+        <DialogControlsSection>
+          <DialogControlsSectionHeader>{title ? "Button mapping for this game" : "Button mapping for all games"}</DialogControlsSectionHeader>
+          {SOURCES.map(([source, label]) => {
+            const value = layer[source] ?? "";
+            const opts = value && !TARGETS.some(([v]) => v === value) ? [...TARGETS, [value, `${value} (set by hand)`] as [string, string]] : TARGETS;
+            return (
+              <DropdownItem
+                key={source}
+                label={label}
+                rgOptions={[{ data: "", label: under(p, source, title) }, ...opts.map(([data, l]) => ({ data, label: l }))]}
+                selectedOption={value}
+                disabled={off}
+                onChange={(o) => mapping(source, o.data || null)}
+              />
+            );
+          })}
+          {own > 0 && (
+            <Field
+              label={title ? "Reset this game's mapping" : "Reset the mapping for all games"}
+              description={`${own} line${own > 1 ? "s" : ""} for ${kindName(p.kind)}`}
+              childrenContainerWidth="fixed"
+            >
+              <DialogButton disabled={off} onClick={() => mapping(null, null)} style={{ minWidth: "11em" }}>
+                Reset
+              </DialogButton>
+            </Field>
+          )}
           <Field
-            label={title ? "Reset this game's mapping" : "Reset the mapping for all games"}
-            description={`${own} line${own > 1 ? "s" : ""} for ${kindName(p.kind)}`}
-            childrenContainerWidth="fixed"
-          >
-            <DialogButton disabled={off} onClick={() => mapping(null, null)} style={{ minWidth: "11em" }}>
-              Reset
-            </DialogButton>
-          </Field>
-        )}
-        <Field
-          label="L2 / R2 at a percentage"
-          description="A button gives that pull, a trigger is scaled to it. Default: the input settings' mapping. Applies from the next game start"
-        />
-      </DialogControlsSection>
+            label="L2 / R2 at a percentage"
+            description="A button gives that pull, a trigger is scaled to it. Default: the input settings' mapping, where Share / View is the touchpad click on a controller without a touchpad. Tilt with right stick is for a controller without a gyro. Applies from the next game start"
+          />
+        </DialogControlsSection>
+      )}
     </>
   );
 }

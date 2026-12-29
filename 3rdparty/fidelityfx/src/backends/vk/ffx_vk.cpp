@@ -62,8 +62,6 @@ void                   BreadcrumbsPrintDeviceInfoVK(FfxInterface* backendInterfa
 void                   RegisterConstantBufferAllocatorVK(FfxInterface* backendInterface, FfxConstantBufferAllocator fpConstantAllocator);
 
 
-static VkDeviceContext sVkDeviceContext = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
-
 #define MAX_PIPELINE_USAGE_PER_FRAME      (10)
 // kyty: GPU jobs one ExecuteGpuJobs call can hold. Frame interpolation schedules about 75, optical flow about 40; the SDK
 // allocated FFX_MAX_GPU_JOBS (256) per effect context (~74 KB each, 57 MB for three) while only ever indexing 256.
@@ -203,6 +201,17 @@ typedef struct BackendContext_VK {
     VkPipelineStageFlags    srcStageMask = 0;
     VkPipelineStageFlags    dstStageMask = 0;
 
+    static constexpr uint32_t kKytyStaticViewCap = 16;
+    struct KytyStaticView {
+        VkImage          image;
+        FfxSurfaceFormat format;
+        uint32_t         usage;
+        int32_t          srvViewIndex;
+        int32_t          uavViewIndex;
+    };
+    KytyStaticView          kytyStaticViews[kKytyStaticViewCap] = {};
+    uint32_t                kytyStaticViewCount = 0;
+
     typedef struct alignas(32) EffectContext {
 
         // Effect identifier -- used for various resource callbacks to application
@@ -296,10 +305,10 @@ FFX_API size_t ffxGetScratchMemorySizeVK(VkPhysicalDevice physicalDevice, size_t
 }
 
 // Create a FfxDevice from a VkDevice
+// kyty: it is the caller's own. The SDK copied it into one variable of the process, which the next effect context was made from: with two devices, the other's.
 FfxDevice ffxGetDeviceVK(VkDeviceContext* vkDeviceContext)
 {
-    sVkDeviceContext = *vkDeviceContext;
-    return reinterpret_cast<FfxDevice>(&sVkDeviceContext);
+    return reinterpret_cast<FfxDevice>(vkDeviceContext);
 }
 
 FfxErrorCode ffxGetInterfaceVK(
@@ -1406,6 +1415,18 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
     // Set things up if this is the first invocation
     if (!backendContext->refCount) {
 
+        // kyty: a failure from here to the ref count leaves nothing (the SDK kept what it had made, and nobody could free it).
+        const auto kytyFail = [backendContext](FfxErrorCode error) {
+            if (backendContext->uniformBuffer != VK_NULL_HANDLE)
+                backendContext->vkFunctionTable.vkDestroyBuffer(backendContext->device, backendContext->uniformBuffer, VK_NULL_HANDLE);
+            if (backendContext->uniformBufferMemory != VK_NULL_HANDLE)
+                backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backendContext->uniformBufferMemory, VK_NULL_HANDLE);
+            if (backendContext->descriptorPool != VK_NULL_HANDLE)
+                backendContext->vkFunctionTable.vkDestroyDescriptorPool(backendContext->device, backendContext->descriptorPool, VK_NULL_HANDLE);
+            resetBackendContext(backendContext);
+            return error;
+        };
+
         resetBackendContext(backendContext);
 
         new (&backendContext->uniformBufferMutex) std::mutex();
@@ -1554,7 +1575,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         descriptorPoolCreateInfo.maxSets = backendContext->maxEffectContexts * FFX_MAX_PASS_COUNT * MAX_PIPELINE_USAGE_PER_FRAME * FFX_MAX_QUEUED_FRAMES;
 
         if (backendContext->vkFunctionTable.vkCreateDescriptorPool(backendContext->device, &descriptorPoolCreateInfo, nullptr, &backendContext->descriptorPool) != VK_SUCCESS) {
-            return FFX_ERROR_BACKEND_API_ERROR;
+            return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
         }
 
         // set bindless resource view to base
@@ -1578,7 +1599,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
 
             if (backendContext->vkFunctionTable.vkCreateBuffer(backendContext->device, &bufferInfo, NULL, &backendContext->uniformBuffer) != VK_SUCCESS)
             {
-                return FFX_ERROR_BACKEND_API_ERROR;
+                return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
             }
 
             // allocate memory block for all uniform buffers
@@ -1604,7 +1625,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
 
                 if (allocInfo.memoryTypeIndex == UINT32_MAX)
                 {
-                    return FFX_ERROR_BACKEND_API_ERROR;
+                    return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
                 }
             }
 
@@ -1616,9 +1637,9 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
                 {
                 case (VK_ERROR_OUT_OF_HOST_MEMORY):
                 case (VK_ERROR_OUT_OF_DEVICE_MEMORY):
-                    return FFX_ERROR_OUT_OF_MEMORY;
+                    return kytyFail(FFX_ERROR_OUT_OF_MEMORY);
                 default:
-                    return FFX_ERROR_BACKEND_API_ERROR;
+                    return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
                 }
             }
 
@@ -1627,13 +1648,13 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
                     backendContext->device, backendContext->uniformBufferMemory, 0, backendContext->uniformBufferSize, 0, &backendContext->uniformBufferMem) !=
                 VK_SUCCESS)
             {
-                return FFX_ERROR_BACKEND_API_ERROR;
+                return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
             }
 
             if (backendContext->vkFunctionTable.vkBindBufferMemory(
                     backendContext->device, backendContext->uniformBuffer, backendContext->uniformBufferMemory, 0) != VK_SUCCESS)
             {
-                return FFX_ERROR_BACKEND_API_ERROR;
+                return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
             }
         }
 
@@ -1641,7 +1662,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         {
             FfxDeviceCapabilities devCaps = {};
             if (GetDeviceCapabilitiesVK(backendInterface, &devCaps) != FFX_OK)
-                return FFX_ERROR_BACKEND_API_ERROR;
+                return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
 
             // Get info for memory used as Breadcrumbs buffer
             VkBufferCreateInfo bufferInfo = {};
@@ -1658,7 +1679,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
             if (backendContext->vkFunctionTable.vkCreateBuffer(backendContext->device, &bufferInfo, nullptr, &testBuffer) != VK_SUCCESS) // kyty: no global entry points
             {
                 FFX_ASSERT_FAIL("Cannot create test Breadcrumbs buffer to find memory requirements!");
-                return FFX_ERROR_BACKEND_API_ERROR;
+                return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
             }
 
             uint32_t memoryTypeBits = 0;
@@ -1727,7 +1748,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
             if (backendContext->breadcrumbsMemoryIndex == UINT32_MAX)
             {
                 FFX_ASSERT_FAIL("No memory that satisfies requirements requested by Breadcrumbs buffer type!");
-                return FFX_ERROR_BACKEND_API_ERROR;
+                return kytyFail(FFX_ERROR_BACKEND_API_ERROR);
             }
 
             // Will switch to use vkCmdWriteBufferMarkerAMD() to write breadcrumbs into the buffer instead of vkCmdFillBuffer() for ensuring proper ordering of writes
@@ -2130,6 +2151,21 @@ FfxErrorCode DestroyBackendContextVK(FfxInterface* backendInterface, FfxUInt32 e
     for (uint32_t frameIndex = 0; frameIndex < FFX_MAX_QUEUED_FRAMES; ++frameIndex)
         destroyDynamicViews(backendContext, effectContextId, frameIndex);
 
+    if (effectContext.effectId == FFX_EFFECT_SHAREDRESOURCES || backendContext->refCount <= 1) {
+        for (uint32_t v = 0; v < backendContext->kytyStaticViewCount; ++v) {
+            const auto& entry = backendContext->kytyStaticViews[v];
+            if (entry.srvViewIndex >= 0 && backendContext->pResourceViews[entry.srvViewIndex].imageView != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[entry.srvViewIndex].imageView, VK_NULL_HANDLE);
+                backendContext->pResourceViews[entry.srvViewIndex].imageView = VK_NULL_HANDLE;
+            }
+            if (entry.uavViewIndex >= 0 && backendContext->pResourceViews[entry.uavViewIndex].imageView != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[entry.uavViewIndex].imageView, VK_NULL_HANDLE);
+                backendContext->pResourceViews[entry.uavViewIndex].imageView = VK_NULL_HANDLE;
+            }
+        }
+        backendContext->kytyStaticViewCount = 0;
+    }
+
     // clean up descriptor set layouts
     if (effectContext.bindlessTextureSrvDescriptorSetLayout)
     {
@@ -2504,7 +2540,7 @@ FfxErrorCode CreateResourceVK(
         uploadDesc.initialState = FFX_RESOURCE_STATE_GENERIC_READ;
         uploadDesc.initData = createResourceDescription->initData;
 
-        backendInterface->fpCreateResource(backendInterface, &uploadDesc, effectContextId, &copySrc);
+        FFX_VALIDATE(backendInterface->fpCreateResource(backendInterface, &uploadDesc, effectContextId, &copySrc)); // kyty: checked
 
         // setup the upload job
         FfxGpuJobDescription copyJob  = { FFX_GPU_JOB_COPY, L"Resource Initialization Copy" };
@@ -2709,6 +2745,68 @@ FfxErrorCode RegisterResourceVK(
 
     // the first call of RegisterResource can be identified because
 
+
+    const auto& desc = backendResource->resourceDescription;
+
+    // Kyty: cache immutable VkImageViews for caller-owned 1-mip 2D images (depth, motion,
+    // HUD-less) that live strictly longer than the shared/effect contexts.
+    if ((desc.flags & KYTY_FFX_RESOURCE_FLAG_STATIC_VIEW) != 0 &&
+        desc.type == FFX_RESOURCE_TYPE_TEXTURE2D && desc.mipCount == 1 && desc.depth == 1)
+    {
+        for (uint32_t v = 0; v < backendContext->kytyStaticViewCount; ++v)
+        {
+            const auto& entry = backendContext->kytyStaticViews[v];
+            if (entry.image == backendResource->imageResource && entry.format == desc.format && entry.usage == desc.usage)
+            {
+                backendResource->srvViewIndex = entry.srvViewIndex;
+                backendResource->uavViewIndex = entry.uavViewIndex;
+                backendResource->uavViewCount = entry.uavViewIndex >= 0 ? 1 : 0;
+                return FFX_OK;
+            }
+        }
+        // Allocate persistent view slots from the shared context's static view range.
+        for (uint32_t i = 0; i < backendContext->maxEffectContexts; ++i)
+        {
+            auto& owner = backendContext->pEffectContexts[i];
+            if (!owner.active || owner.effectId != FFX_EFFECT_SHAREDRESOURCES)
+                continue;
+            const bool needUav = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_UAV);
+            const uint32_t needViews = needUav ? 2u : 1u;
+            const uint32_t limit = getDynamicResourceViewsStartIndex(i, 0);
+            if (backendContext->kytyStaticViewCount < BackendContext_VK::kKytyStaticViewCap &&
+                owner.nextStaticResourceView + needViews < limit)
+            {
+                VkImageViewCreateInfo iv = {};
+                iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                iv.viewType = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_ARRAYVIEW) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+                iv.image = backendResource->imageResource;
+                iv.format = getVkFormatFromSurfaceFormatAndUsage(desc.format, desc.usage);
+                iv.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+                iv.subresourceRange = {getImageAspect(desc.usage), 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                VkImageViewUsageCreateInfo usageInfo = {};
+                addMutableViewForSRV(iv, usageInfo, desc);
+                const int32_t srvIdx = static_cast<int32_t>(owner.nextStaticResourceView++);
+                if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &iv, nullptr, &backendContext->pResourceViews[srvIdx].imageView) != VK_SUCCESS)
+                    return FFX_ERROR_BACKEND_API_ERROR;
+                int32_t uavIdx = -1;
+                if (needUav)
+                {
+                    iv.format = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_DEPTHTARGET) ? VK_FORMAT_D32_SFLOAT : ffxGetVKUAVFormatFromSurfaceFormat(desc.format);
+                    iv.pNext = nullptr;
+                    uavIdx = static_cast<int32_t>(owner.nextStaticResourceView++);
+                    if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &iv, nullptr, &backendContext->pResourceViews[uavIdx].imageView) != VK_SUCCESS)
+                        return FFX_ERROR_BACKEND_API_ERROR;
+                }
+                backendContext->kytyStaticViews[backendContext->kytyStaticViewCount++] = {
+                    backendResource->imageResource, desc.format, desc.usage, srvIdx, uavIdx};
+                backendResource->srvViewIndex = srvIdx;
+                backendResource->uavViewIndex = uavIdx;
+                backendResource->uavViewCount = needUav ? 1 : 0;
+                return FFX_OK;
+            }
+            break;
+        }
+    }
 
     //////////////////////////////////////////////////////////////////////////
     // Create SRVs and UAVs
@@ -3282,6 +3380,7 @@ FfxErrorCode CreatePipelineVK(FfxInterface* backendInterface,
     // One root signature (or pipeline layout) per pipeline
     FFX_ASSERT_MESSAGE(effectContext.nextPipelineLayout < (effectContextId * FFX_MAX_PASS_COUNT) + FFX_MAX_PASS_COUNT, "FFXInterface: Vulkan: Ran out of pipeline layouts. Please increase FFX_MAX_PASS_COUNT");
     BackendContext_VK::PipelineLayout* pPipelineLayout = &backendContext->pPipelineLayouts[effectContext.nextPipelineLayout++];
+    outPipeline->rootSignature = reinterpret_cast<FfxRootSignature>(pPipelineLayout); // kyty: from the start, so that one that fails half way is freed with its context
 
     // Start by creating samplers
     FFX_ASSERT(pipelineDescription->samplerCount <= FFX_MAX_SAMPLERS);
@@ -3502,7 +3601,6 @@ FfxErrorCode CreatePipelineVK(FfxInterface* backendInterface,
     }
 
     // set the root signature to pipeline
-    outPipeline->rootSignature = reinterpret_cast<FfxRootSignature>(pPipelineLayout);
 
     // Only set the command signature if this is setup as an indirect workload
     if (pipelineDescription->indirectWorkload)
@@ -3668,6 +3766,7 @@ FfxErrorCode CreatePipelineVK(FfxInterface* backendInterface,
 
     VkPipeline computePipeline = VK_NULL_HANDLE;
     if (backendContext->vkFunctionTable.vkCreateComputePipelines(backendContext->device, nullptr, 1, &pipelineCreateInfo, nullptr, &computePipeline) != VK_SUCCESS) {
+        backendContext->vkFunctionTable.vkDestroyShaderModule(backendContext->device, shaderModule, nullptr); // kyty
         return FFX_ERROR_BACKEND_API_ERROR;
     }
 
@@ -4232,7 +4331,15 @@ FfxErrorCode ExecuteGpuJobsVK(FfxInterface* backendInterface, FfxCommandList com
         }
         case FFX_GPU_JOB_BARRIER:
         {
-            errorCode = executeGpuJobBarrier(backendContext, gpuJob, vkCommandBuffer);
+            // Kyty: batch consecutive barrier jobs into one vkCmdPipelineBarrier instead of stalling per resource.
+            addBarrier(backendContext, &gpuJob->barrierDescriptor.resource, gpuJob->barrierDescriptor.newState);
+            const bool nextIsBarrier = (i + 1 < backendContext->gpuJobCount) &&
+                                       (backendContext->pGpuJobs[i + 1].jobType == FFX_GPU_JOB_BARRIER);
+            const bool nearFull = (backendContext->scheduledImageBarrierCount >= FFX_MAX_BARRIERS - 1) ||
+                                  (backendContext->scheduledBufferBarrierCount >= FFX_MAX_BARRIERS - 1);
+            if (!nextIsBarrier || nearFull)
+                flushBarriers(backendContext, vkCommandBuffer);
+            errorCode = FFX_OK;
             break;
         }
         default:;

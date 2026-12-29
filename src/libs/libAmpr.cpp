@@ -1,3 +1,4 @@
+#include "common/dipRecorder.h"
 #include "common/liveFlags.h"
 #include <cstdarg>
 #include "common/abi.h"
@@ -11,12 +12,15 @@
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
+#include "loader/padGlyphs.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #include "graphics/native_gpu/gemBacking.h"
+#include "common/deviceThread.h"
+#include <pthread.h>
 #endif
 
 #include <algorithm>
@@ -205,6 +209,7 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 		}
 
 		bool log_missing = false;
+		bool added       = false;
 		{
 			std::scoped_lock lock(g_mutex);
 			auto [it, inserted] = g_resolved_paths.emplace(path, info);
@@ -214,9 +219,13 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 				const bool is_dlc_pak = info.host_path.filename() == "re_dlc_000.pak";
 				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size, is_dlc_pak});
 				info.file_id = it->second.file_id = static_cast<uint32_t>(g_files.size());
+				added = !info.is_dir;
 			} else if (info.result == LibKernel::KERNEL_ERROR_ENOENT) {
 				log_missing = true;
 			}
+		}
+		if (added) {
+			Loader::PadGlyphs::NoteAprFile(info.file_id, Common::PathToString(info.host_path)); // (KYTY_PAD_GLYPHS: Settings picture)
 		}
 		if (!log_missing && info.result == OK && path.starts_with("/addcont")) {
 			LOGF("\tAPR resolve: %s -> %s (%" PRIu64 " bytes)\n", guest_path,
@@ -366,6 +375,7 @@ static void SetSubmissionComplete(uint32_t submission_id) {
 }
 
 static bool CompleteSubmission(uint32_t submission_id) {
+	const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::ReadWait, 200, submission_id);
 	std::unique_lock lock(g_mutex);
 	if (!g_submissions.contains(submission_id)) {
 		return false;
@@ -698,6 +708,10 @@ struct CommandBufferState {
 	uint32_t             gather_scatter_file_id     = 0;
 	uint64_t             gather_scatter_destination = 0;
 	uint64_t             gather_scatter_file_offset = 0;
+	// Only for LogRefusedContents: when the first record since the last reset came, and what was submitted since.
+	std::chrono::steady_clock::time_point started {};
+	uint32_t                              submits        = 0;
+	uint64_t                              submitted_past = 0;
 };
 
 struct AmmUsageStatsData {
@@ -731,8 +745,13 @@ static void RegisterCommandBufferAliasLocked(uint64_t command_buffer, uint64_t b
 	}
 }
 
+static void NoteCommandBufferResetLocked(uint64_t command_buffer, const CommandBufferState& state);
+
 static void EraseCommandBufferStateLocked(uint64_t command_buffer) {
-	g_command_buffers.erase(command_buffer);
+	if (const auto it = g_command_buffers.find(command_buffer); it != g_command_buffers.end()) {
+		NoteCommandBufferResetLocked(command_buffer, it->second);
+		g_command_buffers.erase(it);
+	}
 	for (auto it = g_command_buffer_aliases.begin(); it != g_command_buffer_aliases.end();) {
 		if (it->first == command_buffer || it->second == command_buffer) {
 			it = g_command_buffer_aliases.erase(it);
@@ -865,9 +884,160 @@ static void LogRefusedAppend(const char* why, uint64_t command_buffer, const Com
 	             header ? ReadCommandBufferUnchecked<uint32_t>(command_buffer + COMMAND_BUFFER_TYPE_OFFSET) : 0u);
 }
 
+// How full the command buffers were when the title reset them, the last ones first (under g_command_buffer_mutex).
+struct CommandBufferFill {
+	uint64_t                              command_buffer = 0;
+	uint64_t                              used           = 0;
+	uint64_t                              size           = 0;
+	uint32_t                              commands       = 0;
+	uint32_t                              submits        = 0;
+	std::chrono::steady_clock::time_point started {};
+	std::chrono::steady_clock::time_point reset {};
+};
+static std::array<CommandBufferFill, 64> g_command_buffer_fills {};
+static uint64_t                          g_command_buffer_resets = 0;
+
+// KYTY_AMPR_FULL_LOG=1 (live, off by default): LogRefusedContents, and what is noted for it.
+static bool AmprFullLogOn() {
+	static const Common::Live::Int on("KYTY_AMPR_FULL_LOG", 0);
+	return on.Get() != 0;
+}
+
+static void NoteCommandBufferResetLocked(uint64_t command_buffer, const CommandBufferState& state) {
+	if (state.write_offset == 0 || !AmprFullLogOn()) {
+		return;
+	}
+	g_command_buffer_fills[g_command_buffer_resets++ % g_command_buffer_fills.size()] = {
+	    command_buffer, state.write_offset, state.size, static_cast<uint32_t>(state.commands.size()), state.submits, state.started,
+	    std::chrono::steady_clock::now()};
+}
+
+static const char* AmmCommandName(AmmCommandKind kind) {
+	switch (kind) {
+		case AmmCommandKind::MapAuto: return "map";
+		case AmmCommandKind::MapDirect: return "map direct";
+		case AmmCommandKind::Unmap: return "unmap";
+		case AmmCommandKind::MapPrt: return "map PRT";
+		case AmmCommandKind::AllocatePrt: return "allocate PRT";
+		case AmmCommandKind::UnmapToPrt: return "unmap to PRT";
+		case AmmCommandKind::RemapIntoPrt: return "remap into PRT";
+	}
+	return "?";
+}
+
+static std::string DescribeCommand(const CommandBufferState::CommandData& data, bool with_values) {
+	char text[200];
+	if (const auto* c = std::get_if<CommandBufferState::ReadFileCommand>(&data)) {
+		if (!with_values) return "read file";
+		std::snprintf(text, sizeof(text), "read file 0x%x +0x%" PRIx64 " size 0x%" PRIx64 " -> 0x%" PRIx64, c->file_id, c->file_offset, c->size, c->destination);
+	} else if (const auto* c = std::get_if<CommandBufferState::KernelEventCommand>(&data)) {
+		if (!with_values) return "kernel event";
+		std::snprintf(text, sizeof(text), "kernel event eq 0x%" PRIx64 " id %d data 0x%" PRIx64, c->eq, c->id, c->data);
+	} else if (const auto* c = std::get_if<CommandBufferState::WriteAddressCommand>(&data)) {
+		if (!with_values) return "write address";
+		std::snprintf(text, sizeof(text), "write address 0x%" PRIx64 " = 0x%" PRIx64, c->address, c->value);
+	} else if (const auto* c = std::get_if<CommandBufferState::WaitCommand>(&data)) {
+		if (!with_values) return c->is_counter ? "wait counter" : "wait address";
+		std::snprintf(text, sizeof(text), "wait %s 0x%" PRIx64 " value 0x%" PRIx64 " compare %u", c->is_counter ? "counter" : "address", c->source, c->value, c->compare);
+	} else if (const auto* c = std::get_if<CommandBufferState::WriteCounterCommand>(&data)) {
+		if (!with_values) return "write counter";
+		std::snprintf(text, sizeof(text), "write counter %u = 0x%x", c->index, c->value);
+	} else {
+		const auto& m = std::get<CommandBufferState::AmmMapCommand>(data);
+		if (!with_values) return AmmCommandName(m.kind);
+		std::snprintf(text, sizeof(text), "%s 0x%" PRIx64 " size 0x%" PRIx64 " dmem 0x%" PRIx64 " old 0x%" PRIx64 " type %d prot 0x%x", AmmCommandName(m.kind), m.va,
+		              m.size, m.dmem_offset, m.old_va, m.type, m.prot);
+	}
+	return text;
+}
+
+// #70 (KYTY_AMPR_FULL_LOG=1): what a full command buffer holds: how many records and bytes of each kind, whether the same ones come again and again, the
+// first and the last ones, whether the title submitted them, and how full the buffers were at the resets before. Twice at most.
+// Nothing is gathered for it but the time of a buffer's first record and one line for each reset.
+static void LogRefusedContents(uint64_t command_buffer, const CommandBufferState& state) {
+	static uint32_t told = 0; // (under g_command_buffer_mutex)
+	if (told++ >= 2) {
+		return;
+	}
+	struct Kind {
+		uint64_t count = 0, bytes = 0;
+	};
+	const auto                      now = std::chrono::steady_clock::now();
+	const auto                      ms  = [now](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(now - t).count(); };
+	std::map<std::string, Kind>     kinds;
+	std::map<std::string, uint64_t> same;
+	uint64_t                        known = 0;
+	const auto&                     c     = state.commands;
+	for (size_t i = 0; i < c.size(); i++) {
+		const uint64_t next = i + 1 < c.size() ? c[i + 1].record_offset : state.write_offset;
+		auto&          kind = kinds[DescribeCommand(c[i].data, false)];
+		kind.count++;
+		kind.bytes += next - c[i].record_offset; // (with the records Kyty keeps no command for that follow it)
+		known += next - c[i].record_offset;
+		same[DescribeCommand(c[i].data, true)]++;
+	}
+	std::fprintf(stderr,
+	             "ampr full: buffer 0x%llx holds %zu commands in %llu of %llu bytes, %llu bytes before the first; filled for %.1f ms; submitted %u times "
+	             "since its reset, the last time up to %llu; %zu different commands\n",
+	             static_cast<unsigned long long>(command_buffer), c.size(), static_cast<unsigned long long>(state.write_offset),
+	             static_cast<unsigned long long>(state.size), static_cast<unsigned long long>(state.write_offset - known), ms(state.started), state.submits,
+	             static_cast<unsigned long long>(state.submitted_past), same.size());
+	for (const auto& [name, kind]: kinds) {
+		std::fprintf(stderr, "ampr full:   %6llu x %-15s %7llu bytes\n", static_cast<unsigned long long>(kind.count), name.c_str(),
+		             static_cast<unsigned long long>(kind.bytes));
+	}
+	std::vector<std::pair<uint64_t, std::string>> most;
+	for (const auto& [text, count]: same) {
+		if (count > 1) most.emplace_back(count, text);
+	}
+	std::sort(most.rbegin(), most.rend());
+	for (size_t i = 0; i < std::min<size_t>(most.size(), 10); i++) {
+		std::fprintf(stderr, "ampr full:   %llu times: %s\n", static_cast<unsigned long long>(most[i].first), most[i].second.c_str());
+	}
+	for (size_t i = 0; i < c.size(); i++) {
+		if (i == 24 && c.size() > 64) {
+			std::fprintf(stderr, "ampr full:   ...\n");
+			i = c.size() - 40;
+		}
+		std::fprintf(stderr, "ampr full:   [%zu] at %llu: %s\n", i, static_cast<unsigned long long>(c[i].record_offset), DescribeCommand(c[i].data, true).c_str());
+	}
+	const uint64_t kept = std::min<uint64_t>(g_command_buffer_resets, g_command_buffer_fills.size());
+	std::fprintf(stderr, "ampr full: the last %llu of %llu resets, the newest first\n", static_cast<unsigned long long>(kept),
+	             static_cast<unsigned long long>(g_command_buffer_resets));
+	for (uint64_t i = 1; i <= kept; i++) {
+		const auto& f = g_command_buffer_fills[(g_command_buffer_resets - i) % g_command_buffer_fills.size()];
+		std::fprintf(stderr, "ampr full:   0x%llx: %llu of %llu bytes, %u commands, submitted %u times, filled from -%.1f to -%.1f ms%s\n",
+		             static_cast<unsigned long long>(f.command_buffer), static_cast<unsigned long long>(f.used), static_cast<unsigned long long>(f.size), f.commands,
+		             f.submits, ms(f.started), ms(f.reset), f.command_buffer == command_buffer ? " (this one)" : "");
+	}
+}
+
+// #70: KYTY_AMPR_CMDBUF_OVERFLOW=1 (live, off by default until it has more game tests): a record that no longer fits
+// the title's command buffer is still accepted. Kyty runs the commands from state.commands, not from the guest buffer,
+// so the record is kept there, the header's offset and count still advance, and only the copy into guest memory is
+// skipped (it goes to a scratch buffer instead), so nothing is written past the buffer. Off: refused, as before (a
+// title that checks the result stops on int 0x41). AnyPS5 grows the buffer for the same reason (AnyPS5#11727).
+static bool CommandBufferOverflowOn() {
+	static const Common::Live::Int overflow("KYTY_AMPR_CMDBUF_OVERFLOW", 0);
+	return overflow.Get() != 0;
+}
+
+// Where a record's bytes go: the guest buffer, or (past a full buffer, see above) a scratch buffer nobody reads.
+static void* CommandBufferRecordAddress(const CommandBufferState* state, bool in_guest, uint64_t record_size) {
+	alignas(16) static thread_local uint8_t scratch[64];
+	if (in_guest) {
+		return reinterpret_cast<void*>(state->buffer + state->write_offset);
+	}
+	return record_size <= sizeof(scratch) ? scratch : nullptr;
+}
+
 static bool EnsureCommandBufferRecordSpace(uint64_t command_buffer, CommandBufferState* state,
-                                           uint64_t record_size) {
+                                           uint64_t record_size, bool* in_guest) {
+	*in_guest       = true;
 	const char* why = nullptr;
+	if (state != nullptr && state->write_offset == 0 && AmprFullLogOn()) {
+		state->started = std::chrono::steady_clock::now();
+	}
 	if (state == nullptr || record_size == 0) {
 		why = "no state or empty record";
 	} else if (!ValidateCommandBufferHeader(command_buffer, state)) {
@@ -875,12 +1045,26 @@ static bool EnsureCommandBufferRecordSpace(uint64_t command_buffer, CommandBuffe
 	} else if (state->buffer == 0) {
 		why = "no buffer";
 	} else if (record_size > state->size || state->write_offset > state->size - record_size) {
+		if (CommandBufferOverflowOn() && state->write_offset + record_size <= std::numeric_limits<uint32_t>::max()) {
+			static std::atomic<uint32_t> told {0};
+			if (told.fetch_add(1, std::memory_order_relaxed) == 0) {
+				std::fprintf(stderr,
+				             "ampr: command buffer 0x%llx full (size %llu), keeping records past it outside guest memory "
+				             "(KYTY_AMPR_CMDBUF_OVERFLOW); said once\n",
+				             static_cast<unsigned long long>(command_buffer), static_cast<unsigned long long>(state->size));
+			}
+			*in_guest = false;
+			return true;
+		}
 		why = "full";
 	} else if (!ValidateCommandBufferBacking(state)) {
 		why = "buffer not in guest memory";
 	}
 	if (why != nullptr) {
 		LogRefusedAppend(why, command_buffer, state, record_size);
+		if (state != nullptr && state->write_offset != 0 && AmprFullLogOn()) {
+			LogRefusedContents(command_buffer, *state);
+		}
 		return false;
 	}
 	return true;
@@ -1033,6 +1217,9 @@ static bool WriteCommandBufferPointers(uint64_t command_buffer, uint64_t buffer,
 
 	std::scoped_lock lock(g_command_buffer_mutex);
 	auto&            state = g_command_buffers[command_buffer];
+	NoteCommandBufferResetLocked(command_buffer, state);
+	state.submits          = 0;
+	state.submitted_past   = 0;
 	state.buffer           = buffer;
 	state.size             = size;
 	state.write_offset     = write_offset;
@@ -1168,14 +1355,17 @@ static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32
 	}
 
 	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size)) {
+	bool  in_guest = true;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size, &in_guest)) {
 		return false;
 	}
 
 	const auto record_offset = state.write_offset;
 	const auto record=EncodeAprReadRecord(opcode,file_id,destination,size,file_offset,record_size);
     if(record_size>sizeof(record) || record[0]==0) return false;
-    std::memcpy(reinterpret_cast<void*>(state.buffer+record_offset),record.data(),static_cast<size_t>(record_size));
+    void* record_addr=CommandBufferRecordAddress(&state,in_guest,record_size);
+    if(record_addr==nullptr) return false;
+    std::memcpy(record_addr,record.data(),static_cast<size_t>(record_size));
 	state.commands.push_back({record_offset, CommandBufferState::ReadFileCommand {
 	                                             file_id, destination, size, file_offset}});
 	if (!CommitCommandBufferRecord(command_buffer, &state, record_size)) {
@@ -1204,13 +1394,17 @@ static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_
 	}
 
 	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE)) {
+	bool  in_guest = true;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE, &in_guest)) {
 		return false;
 	}
 
 	const auto record_offset = state.write_offset;
-	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), record.data(),
-	            sizeof(record));
+	void*      record_addr   = CommandBufferRecordAddress(&state, in_guest, KERNEL_EVENT_RECORD_SIZE);
+	if (record_addr == nullptr) {
+		return false;
+	}
+	std::memcpy(record_addr, record.data(), sizeof(record));
 	state.commands.push_back(
 	    {record_offset, CommandBufferState::KernelEventCommand {eq, id, data}});
 	return CommitCommandBufferRecord(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE);
@@ -1358,11 +1552,15 @@ static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::Com
 	}
 
 	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size)) {
+	bool  in_guest = true;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size, &in_guest)) {
 		return false;
 	}
 
-	auto* record_addr    = reinterpret_cast<void*>(state.buffer + state.write_offset);
+	auto* record_addr = CommandBufferRecordAddress(&state, in_guest, record_size);
+	if (record_addr == nullptr) {
+		return false;
+	}
 	std::memset(record_addr, 0, static_cast<size_t>(record_size));
     if(const auto* m=std::get_if<CommandBufferState::AmmMapCommand>(&command)) {
         unsigned kind=3;
@@ -1733,10 +1931,83 @@ struct Submission {
 	uint64_t            seq    = 0;     // the submit order across the AMM and APR queues (QueueOrder)
 	double              held   = 0;     // when the order between the queues first held a command of it
 	bool                warned = false;
+	// KYTY_AMM_WAIT_AT_EVENTS: at its end, the maps made by then are in the GPU's page tables (`landed`); a worker waits
+	// for them without the engine lock (`landing`, with `busy`).
+	bool landed  = false;
+	bool landing = false;
 };
 
-// KYTY_APR_LOOKAHEAD (the APR engine): 0 or unset, a submission issues its reads up to its next command that is not a
-// read, and the next submission starts once it has completed. 1: reads are also issued past write*OnCompletion commands
+// KYTY_AMM_WAIT_AT_EVENTS=1 (off by default; superkeka's 6068915c8, github.com/superkeka/KytyPS5-Native): the
+// page-table updates of the title's AMM maps land some 100 us after the map call. Where nothing waits for them
+// (KYTY_NATIVE_GPU_VA_DEFER, on: only KFD submissions wait, and a CS job only for the updates issued before it), GPU
+// work submitted before a map can see its range only once they land, and nothing tells the title when that is. With
+// this switch what may follow a map waits for the maps made by then: a read before its bytes go into the pages, and
+// whatever the title can see (an address written, a kernel event, the end of a submission), so GPU work waiting on
+// such a label or event runs on the new page tables, as on the PS5. The maps themselves wait as before (VA_DEFER,
+// KYTY_AMM_VA_BATCH, carves, the KFD flush on map). Read once, logged once when on.
+static bool AmmWaitAtEvents() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_AMM_WAIT_AT_EVENTS");
+		const bool  r = v != nullptr && v[0] == '1';
+		if (r) {
+			std::fprintf(stderr, "AMPR: KYTY_AMM_WAIT_AT_EVENTS=1: address writes, kernel events, reads and the end of a "
+			                     "submission wait for the page-table updates of the AMM maps before them\n");
+		}
+		return r;
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+// KYTY_AMM_WAIT_AT_EVENTS: the GemBacking timeline point after the latest map an engine ran (0: none, or the switch off).
+static std::atomic<uint64_t> g_maps_made {0};
+
+// After a map command ran: the point its page-table updates (and every one before them) reach.
+static void NoteMapsMade() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	if (!AmmWaitAtEvents()) {
+		return;
+	}
+	if (const auto* gem = LibKernel::Memory::GetGemBacking(); gem != nullptr) {
+		const uint64_t point = gem->VaIssuedPoint();
+		for (uint64_t cur = g_maps_made.load(std::memory_order_relaxed);
+		     cur < point && !g_maps_made.compare_exchange_weak(cur, point, std::memory_order_release, std::memory_order_relaxed);) {
+		}
+	}
+#endif
+}
+
+static bool MapsLanded(uint64_t maps) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	const auto* gem = maps != 0 ? LibKernel::Memory::GetGemBacking() : nullptr;
+	return gem == nullptr || gem->VaLanded(maps);
+#else
+	(void)maps;
+	return true;
+#endif
+}
+
+// Without the engine lock: the updates up to `maps` are in the page tables (or 50 ms passed).
+static void WaitMapsLanded(uint64_t maps) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	if (const auto* gem = maps != 0 ? LibKernel::Memory::GetGemBacking() : nullptr; gem != nullptr) {
+		(void)gem->WaitVaLanded(maps);
+	}
+#else
+	(void)maps;
+#endif
+}
+
+// KYTY_AMM_WAIT_AT_EVENTS: whether the end of `s` must first wait for the maps made so far.
+static bool EndWaitsForMaps(const Submission& s) {
+	return AmmWaitAtEvents() && !s.landed && !MapsLanded(g_maps_made.load(std::memory_order_acquire));
+}
+
+// KYTY_APR_LOOKAHEAD (the APR engine; unset: 2, for every title): 0, a submission issues its reads up to its next command
+// that is not a read, and the next submission starts once it has completed. 1: reads are also issued past write*OnCompletion commands
 // (counter, address, kernel event). They still run in order at the cursor, once every read before them is done: the SDK
 // says they wait for the preceding commands of their buffer, and nothing says later commands wait for them. 2: also,
 // the next submissions of the priority issue their reads while the one before finishes, when no wait or map is left
@@ -1748,7 +2019,10 @@ struct Submission {
 static int AprLookahead() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_APR_LOOKAHEAD");
-		return v != nullptr && v[0] >= '0' && v[0] <= '3' ? v[0] - '0' : 0;
+		if (v == nullptr || v[0] == '\0') {
+			return 2; // 2 cut slow-storage startup stalls (USB, SAROS) and was neutral elsewhere (etisare, 12-16)
+		}
+		return v[0] >= '0' && v[0] <= '3' ? v[0] - '0' : 0;
 	}();
 	return mode;
 }
@@ -1875,6 +2149,9 @@ public:
 	// for) wakes when that engine moves instead of at its next 100 us poll: every wake bumps m_events, which a waiting
 	// worker's sleep watches. Lock-free (atomics and notify only), so either engine may poke the other under its own lock.
 	void Wake() {
+		if (!Mapper()) {
+			Common::DipRecorder::Count(Common::DipRecorder::g_counters.reader_wakes); // calls: each wakes every sleeping reader
+		}
 		m_events.fetch_add(1, std::memory_order_release);
 		m_cv.notify_all();
 		m_poll_cv.notify_all();
@@ -1937,6 +2214,7 @@ private:
 		uint64_t    offset;
 		uint64_t    size;
 		double      queued;
+		uint64_t    maps = 0; // KYTY_AMM_WAIT_AT_EVENTS: g_maps_made as the read was issued
 	};
 
 	struct Timing {
@@ -2052,6 +2330,11 @@ private:
 	static bool IsRead(const Submission& s, size_t index) {
 		return std::holds_alternative<CommandBufferState::ReadFileCommand>(s.commands[index].data);
 	}
+	// The command at the cursor of `s` is a map (not its end, or its end's wait for maps: KYTY_AMM_WAIT_AT_EVENTS).
+	static bool AtMap(const Submission& s) {
+		return !s.landing && s.cursor < s.commands.size() &&
+		       std::holds_alternative<CommandBufferState::AmmMapCommand>(s.commands[s.cursor].data);
+	}
 	static const CommandBufferState::ReadFileCommand& Read(const Submission& s, size_t index) {
 		return std::get<CommandBufferState::ReadFileCommand>(s.commands[index].data);
 	}
@@ -2094,6 +2377,12 @@ private:
                     submission.diag_wait_cmp, (unsigned long long)submission.diag_wait_value, (unsigned)result);
             }
         }
+		if (Common::DipRecorder::On() && submission.submitted != 0) [[unlikely]] {
+			const uint64_t end = Common::DipRecorder::Now();
+			const double   dur = std::max(0.0, NowSeconds() - submission.submitted);
+			Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::Submission, end - static_cast<uint64_t>(dur * 1e9), end, Mapper() ? 1 : 0,
+			                            submission.commands.size(), submission.priority);
+		}
 		AprShared::WriteResult(submission.result, result, error_offset);
 		AprShared::SetSubmissionComplete(submission.id);
 		if (LogStreamingTiming()) {
@@ -2159,10 +2448,10 @@ private:
 				s.cursor++;
 				continue;
 			}
-			const double queued = !LogStreamingTiming() ? 0.0 : NowSeconds();
+			const double queued = !LogStreamingTiming() && !Common::DipRecorder::On() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
-				pieces.push_back({&s, s.cursor, at, next - at, queued});
+				pieces.push_back({&s, s.cursor, at, next - at, queued, g_maps_made.load(std::memory_order_acquire)});
 				state.pieces_left++;
 				at = next;
 			}
@@ -2197,6 +2486,11 @@ private:
 			if (!s.in_flight.empty()) {
                 DiagStage(s, 2);
 				return nullptr; // a barrier, the end or a failure waits for the reads before it
+			}
+			if ((s.error_index != kNone || s.cursor == s.commands.size()) && EndWaitsForMaps(s)) {
+				s.busy    = true;
+				s.landing = true;
+				return &s; // KYTY_AMM_WAIT_AT_EVENTS: Run waits for the maps without the lock
 			}
 			if (s.error_index != kNone) {
 				Complete(s, s.error, static_cast<uint32_t>(s.commands[s.error_index].record_offset));
@@ -2347,10 +2641,10 @@ private:
 				LogCommand(s.commands[i], OK, s.priority);
 				continue;
 			}
-			const double queued = !LogStreamingTiming() ? 0.0 : NowSeconds();
+			const double queued = !LogStreamingTiming() && !Common::DipRecorder::On() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
-				pieces.push_back({&s, i, at, next - at, queued});
+				pieces.push_back({&s, i, at, next - at, queued, g_maps_made.load(std::memory_order_acquire)});
 				state.pieces_left++;
 				at = next;
 			}
@@ -2400,11 +2694,21 @@ private:
 					DiagStage(s, 2);
 					return nullptr; // reads already issued finish first
 				}
+				if (EndWaitsForMaps(s)) {
+					s.busy    = true;
+					s.landing = true;
+					return &s; // KYTY_AMM_WAIT_AT_EVENTS: Run waits for the maps without the lock
+				}
 				Complete(s, s.error, static_cast<uint32_t>(s.commands[s.error_index].record_offset));
 				q.pop_front();
 				continue;
 			}
 			if (s.cursor == s.commands.size()) {
+				if (EndWaitsForMaps(s)) {
+					s.busy    = true;
+					s.landing = true;
+					return &s;
+				}
 				Complete(s, OK, 0); // every read was done for the cursor to pass it
 				q.pop_front();
 				continue;
@@ -2474,6 +2778,31 @@ private:
 	}
 
 	void Run(const std::stop_token& stop) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+		// A name of their own: KYTY_GUEST_CPU_THREADS can then send the archive readers to the title's CPUs
+		// (kernel/pthread.cpp keeps CPU 12, the main thread's, out of that mask) without taking every other unnamed Kyty
+		// thread along. On the BC-250, CPU 13 is CPU 12's SMT twin: with the readers on Kyty's 13-15, the title's main
+		// thread and the PM4 translator lose part of their core (about 22 % of the main thread's throughput, measured on a BC-250).
+		pthread_setname_np(pthread_self(), m_engine == Engine::Apr ? "kyty-apr" : "kyty-amm");
+		// KYTY_APR_DEVICE_PRIO=N (default 0: off): the APR readers run SCHED_FIFO N, as a device beside the title (the
+		// console's storage controller decompresses in hardware), like the audio devices (Common::Thread::RunAsDevice):
+		// on the title's CPUs a busy title then cannot leave the streaming behind.
+		if (m_engine == Engine::Apr) {
+			if (const char* v = std::getenv("KYTY_APR_DEVICE_PRIO"); v != nullptr && std::atoi(v) > 0) {
+				const bool ok = Common::Thread::RunAsDevice("KYTY_APR_DEVICE_PRIO", std::clamp(std::atoi(v), 1, 9)); // below the audio devices' 10
+				// What the thread really got: policy, level and CPUs, once per thread; a refusal says so,
+				// and the thread goes on as an ordinary one.
+				sched_param sp {};
+				int         pol = -1;
+				pthread_getschedparam(pthread_self(), &pol, &sp);
+				cpu_set_t cs;
+				CPU_ZERO(&cs);
+				sched_getaffinity(0, sizeof(cs), &cs);
+				std::fprintf(stderr, "apr device: %s %s, policy %d level %d, %d CPUs\n", m_engine == Engine::Apr ? "kyty-apr" : "kyty-amm",
+				             ok ? "real-time" : "REFUSED (ordinary thread)", pol, sp.sched_priority, CPU_COUNT(&cs));
+			}
+		}
+#endif
         // Only the APR engine's ordinary host-stack workers can use the direct archive route.
         const char* direct = std::getenv("KYTY_APR_HOST_ARCHIVE");
         if (m_engine == Engine::Apr && direct && direct[0]=='1') Common::SetArchiveHostWorker(true);
@@ -2491,24 +2820,34 @@ private:
 			}
 			// (bc250) An open VA batch closes before anything but its submission's next map command runs, and before
 			// the worker sleeps: its TLB flush is never left owed.
-			if (m_va_batch_sub != nullptr &&
-			    (barrier != m_va_batch_sub ||
-			     !std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data))) {
+			if (m_va_batch_sub != nullptr && (barrier != m_va_batch_sub || !AtMap(*barrier))) {
 				m_va_batch_sub = nullptr;
 				lock.unlock();
 				LibKernel::Memory::GpuVaBatchEnd();
 				lock.lock();
 			}
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
-			if (m_va_defer_sub != nullptr &&
-			    (barrier != m_va_defer_sub ||
-			     !std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data))) {
+			if (m_va_defer_sub != nullptr && (barrier != m_va_defer_sub || !AtMap(*barrier))) {
 				m_va_defer_sub = nullptr;
 				lock.unlock();
 				m_va_defer.reset();
 				lock.lock();
 			}
 #endif
+			if (barrier != nullptr && barrier->landing) {
+				// KYTY_AMM_WAIT_AT_EVENTS: the end of the submission waits for the maps made so far, without the lock.
+				if (std::any_of(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); })) {
+					Wake(); // the reads queued meanwhile go to the other workers
+				}
+				HandPoll();
+				lock.unlock();
+				WaitMapsLanded(g_maps_made.load(std::memory_order_acquire));
+				lock.lock();
+				barrier->landing = false;
+				barrier->busy    = false;
+				barrier->landed  = true;
+				continue;
+			}
 			if (barrier != nullptr) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
 				// KYTY_AMM_VA_BATCH (dev c955d5b0; its default: GemBacking::VaBatchSyncWanted): up to 64 consecutive map commands of the submission
@@ -2565,6 +2904,7 @@ private:
 						}
 						va_batch_open = more && LibKernel::Memory::GpuVaBatchOpen();
 					}
+					NoteMapsMade(); // after the WinScope: its window ops went to the kernel at its end
 					lock.lock();
 					if (profile_map) {
 						for (size_t k = 0; k < ran; k++) {
@@ -2613,6 +2953,11 @@ private:
 					m_va_defer_n = 0;
 				}
 #endif
+				// KYTY_AMM_WAIT_AT_EVENTS: what the title can see waits for the maps made before it.
+				if (AmmWaitAtEvents() && (std::holds_alternative<CommandBufferState::WriteAddressCommand>(command.data) ||
+				                          std::holds_alternative<CommandBufferState::KernelEventCommand>(command.data))) {
+					WaitMapsLanded(g_maps_made.load(std::memory_order_acquire));
+				}
 				const int result = ExecuteCommand(command);
 				if (va_batch && (!va_batch_more || result != OK)) {
 					LibKernel::Memory::GpuVaBatchEnd();
@@ -2624,6 +2969,9 @@ private:
 					m_va_defer.reset();
 				}
 #endif
+				if (std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data)) {
+					NoteMapsMade();
+				}
 				const bool va_batch_open = va_batch && va_batch_more && result == OK && LibKernel::Memory::GpuVaBatchOpen();
 				const double ended = profile_map ? NowSeconds() : 0.0;
 				LogCommand(command, result, barrier->priority);
@@ -2662,6 +3010,9 @@ private:
 			}
 			auto queue = std::find_if(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); });
 			if (queue == m_pieces.end()) {
+				if (!Mapper()) {
+					Common::DipRecorder::Count(Common::DipRecorder::g_counters.reader_empty); // woke (or came back) to nothing to read
+				}
 				const auto moved = [&] { return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen; };
 				// One waiting worker polls (100 us) for a wait to be met (superkeka #68, txjc); the other waiting workers sleep
 				// until an event, or until the poller leaves for work or stops waiting and hands the polling on (HandPoll).
@@ -2669,12 +3020,18 @@ private:
 				// Off: every waiting worker polls, as before.
 				// KYTY_AMPR_SINGLE_POLLER=1 is the same switch under etisare/dev's name (read once there, live here).
 				static const Common::Live::Int one_poller("KYTY_APR_ONE_POLLER", 0);
+				// KYTY_APR_POLL_US (live, default 100): the poller's period. Every wait it polls for is also
+				// woken by an event (Wake, PokeOther) when this process satisfies it; the poll only catches what the GPU
+				// writes. At 100 us the one poller makes ~10 000 wakeups/s on Kyty's saturated CPUs (500 us cut
+				// overrun time by 18 % on a BC-250, three routes).
+				static const Common::Live::Int poll_us("KYTY_APR_POLL_US", 100);
+				const auto poll = std::chrono::microseconds(std::clamp<int64_t>(poll_us.Get(), 20, 5000));
 				static const Common::Live::Int single_poller("KYTY_AMPR_SINGLE_POLLER", 0);
 				if (waiting && one_poller.Get() == 0 && single_poller.Get() == 0) {
-					m_cv.wait_for(lock, std::chrono::microseconds(100), moved);
+					m_cv.wait_for(lock, poll, moved);
 				} else if (waiting && !m_polling) {
 					m_polling = true;
-					m_cv.wait_for(lock, std::chrono::microseconds(100), moved);
+					m_cv.wait_for(lock, poll, moved);
 					m_polling = false;
 				} else if (waiting) {
 					m_poll_sleepers++;
@@ -2693,13 +3050,25 @@ private:
 			const bool profile_read = LogStreamingTiming();
 			HandPoll();
 			lock.unlock();
-			const double started = profile_read ? NowSeconds() : 0.0;
+			if (piece.maps != 0) {
+				WaitMapsLanded(piece.maps); // KYTY_AMM_WAIT_AT_EVENTS: the maps made before the read was issued
+			}
+			const bool     dips    = Common::DipRecorder::On();
+			const double   started = profile_read || dips ? NowSeconds() : 0.0;
+			const uint64_t dip0    = dips ? Common::DipRecorder::Now() : 0;
+			const uint64_t dip_cpu = dips ? Common::DipRecorder::CpuNow() : 0;
 			uint64_t  bytes_read = 0;
 			const int result     = host_file != nullptr
 			                           ? ReadHostFileToGuest(r.file_id, host_file->path, r.file_offset + piece.offset,
 			                                                 r.destination + piece.offset, piece.size, &bytes_read)
 			                           : LibKernel::KERNEL_ERROR_ENOENT;
 			const double ended = profile_read ? NowSeconds() : 0.0;
+			if (dips) [[unlikely]] {
+				Common::DipRecorder::Add(Common::DipRecorder::Kind::Piece, dip0, bytes_read,
+				                         piece.queued != 0 ? static_cast<uint64_t>(std::max(0.0, started - piece.queued) * 1e6) : 0,
+				                         Common::DipRecorder::CpuNow() - dip_cpu);
+				Common::DipRecorder::g_counters.piece_bytes.fetch_add(bytes_read, std::memory_order_relaxed);
+			}
 			lock.lock();
 			if (profile_read) {
 				auto& timing = m_timing[piece.s->priority];
@@ -2827,6 +3196,13 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	if (end == 0 || end > state.write_offset) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
+	if (AmprFullLogOn()) {
+		std::scoped_lock lock(g_command_buffer_mutex);
+		if (const auto it = ResolveCommandBufferStateLocked(command_buffer); it != g_command_buffers.end()) {
+			it->second.submits++;
+			it->second.submitted_past = end;
+		}
+	}
 	state.commands.erase(std::lower_bound(state.commands.begin(), state.commands.end(), end,
 	                                      [](const auto& command, uint64_t offset) {
 		                                      return command.record_offset < offset;
@@ -2850,7 +3226,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	submission.commands  = std::move(state.commands);
 	submission.result    = result;
 	submission.id        = id;
-	submission.submitted = LogAmm() || LogStreamingTiming() ? NowSeconds() : 0.0;
+	submission.submitted = LogAmm() || LogStreamingTiming() || Common::DipRecorder::On() ? NowSeconds() : 0.0;
 	(amm ? amm_engine : apr_engine).Submit(priority, std::move(submission));
 	return OK;
 }
@@ -2863,13 +3239,17 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size, 
 	}
 
 	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size)) {
+	bool  in_guest = true;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size, &in_guest)) {
 		return false;
 	}
 
-	std::memset(reinterpret_cast<void*>(state.buffer + state.write_offset), 0,
-	            static_cast<size_t>(record_size));
-    if(first_word && record_size>=4) std::memcpy(reinterpret_cast<void*>(state.buffer+state.write_offset),&first_word,4);
+	void* record_addr = CommandBufferRecordAddress(&state, in_guest, record_size);
+	if (record_addr == nullptr) {
+		return false;
+	}
+	std::memset(record_addr, 0, static_cast<size_t>(record_size));
+    if(first_word && record_size>=4) std::memcpy(record_addr,&first_word,4);
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
 
@@ -3026,8 +3406,8 @@ static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uin
 }
 #endif
 
-static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& host_path, uint64_t file_offset,
-                               uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+static int ReadHostFileToGuestHost(uint32_t file_id, const std::filesystem::path& host_path, uint64_t file_offset,
+                                   uint64_t destination, uint64_t size, uint64_t* bytes_read) {
 	if (bytes_read == nullptr) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
@@ -3119,6 +3499,16 @@ static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& ho
 	}
 
 	return OK;
+}
+
+// KYTY_PAD_GLYPHS (loader/padGlyphs.h): a read of the Settings picture's file gets the picture of the set shown.
+static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& host_path, uint64_t file_offset,
+                               uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+	const int result = ReadHostFileToGuestHost(file_id, host_path, file_offset, destination, size, bytes_read);
+	if (result == OK && bytes_read != nullptr && *bytes_read != 0) {
+		Loader::PadGlyphs::PatchAprRead(file_id, file_offset, destination, *bytes_read);
+	}
+	return result;
 }
 
 static int KYTY_SYSV_ABI CommandBufferConstructor(void* command_buffer) {

@@ -1,15 +1,28 @@
 // KytyPS5-Native itself: where it comes from, its version, the release channel, install, updates,
 // the previous version and the kernel config. Shown on the plugin page's Setup tab; the side panel
 // only shows what needs doing (setupNeeds) and links here. Releases are looked for only when asked.
-import { ConfirmModal, DialogButton, DropdownItem, Field, showModal } from "@decky/ui";
+import { ConfirmModal, DialogButton, DropdownItem, Field, Focusable, Navigation, ProgressBarWithInfo, showModal } from "@decky/ui";
+import { useEffect, useState } from "react";
 import {
   Channel,
+  HlxDlss,
+  cancelHlxDlssSetup,
+  hlxDlssStatus,
+  startHlxDlssSetup,
+  MAKO_LICENSE_URL,
+  MakoModel,
   PluginView,
   Release,
   State,
   installKyty,
+  installMakoModel,
+  installMakoProgram,
+  makoProgramStatus,
+  removeMakoProgram,
   latestRelease,
+  makoModelStatus,
   pretty,
+  removeMakoModel,
   rollbackKyty,
   setChannel,
   short,
@@ -68,7 +81,7 @@ export function kytyFrom(state: State): string {
 }
 
 export function modeText(state: State): string {
-  return !state.ps5_apu ? "Vulkan path (native mode needs the PS5's APU)" : state.helper ? "Native mode, root helper running" : "Root helper not running";
+  return !state.ps5_apu ? "No PS5 chip here: Kyty needs a BC-250 or a PS5 running Linux" : state.helper ? "Native mode, root helper running" : "Root helper not running";
 }
 
 // What the side panel points out: [what, why], in the order to do them.
@@ -204,6 +217,182 @@ export function SetupRows({ view, state }: { view: PluginView; state: State }) {
         />
       )}
       {release?.error && <Field label="No connection to GitHub" description={release.error} focusable />}
+      <HlxDlssRow />
+      <MakoFilesRow view={view} />
     </>
+  );
+}
+
+// HLX DLSS's set-up (gaps.md G65): built on this PC by HelixSR's setup from NVIDIA's DLSS DLL, which it downloads under
+// NVIDIA's licence; started only after that is shown and accepted, with no game running (Kyty's menu greys HLX DLSS
+// until then and names this tab). It runs in the background at nice 19, its progress read every second; Cancel stops it.
+function HlxDlssRow() {
+  const [d, setD] = useState<HlxDlss | null>(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    hlxDlssStatus().then(setD, () => setD(null));
+  }, [tick]);
+  useEffect(() => {
+    if (!d?.running) return;
+    const t = setTimeout(() => setTick((n) => n + 1), 1000);
+    return () => clearTimeout(t);
+  }, [d, tick]);
+  if (!d || (d.installed && !d.running && d.job !== "done")) return null;
+  const start = () =>
+    confirm(
+      "Set up HLX DLSS",
+      "HLX DLSS runs DLSS's Model E network through HelixSR, by Lonewolf (github.com/lonewolf0622/HelixSR). Its files are built " +
+        "on each PC and are not part of KytyPS5-Native. HelixSR's setup downloads NVIDIA's DLSS DLL (nvngx_dlss.dll) from " +
+        "NVIDIA's DLSS repository on GitHub, under NVIDIA's licence, and builds the network from it: setting up means you " +
+        "accept that licence. About 5 minutes on a BC-250; start no game meanwhile. " +
+        "Saved in ~/.local/share/KytyPS5-Native/hlx/dlls/hlx-dlss. If you don't, Kyty does it at the next game start.",
+      "Accept and set up",
+      async () => {
+        const r = await startHlxDlssSetup();
+        if (!r.ok) toast(r.log || "failed");
+        setTick((n) => n + 1);
+      },
+    );
+  const cancel = async () => {
+    const r = await cancelHlxDlssSetup();
+    if (!r.ok) toast(r.log || "failed");
+    setTimeout(() => setTick((n) => n + 1), 3500);
+  };
+  if (d.running) {
+    return (
+      <>
+        <Field label="HLX DLSS" description="Setting up: HelixSR builds it from NVIDIA's DLSS DLL" childrenContainerWidth="fixed">
+          <DialogButton onClick={cancel} style={{ minWidth: "11em" }}>
+            Cancel
+          </DialogButton>
+        </Field>
+        <ProgressBarWithInfo indeterminate={d.percent < 0} nProgress={Math.max(d.percent, 0)} sOperationText={d.text || "Starting..."} />
+      </>
+    );
+  }
+  const last =
+    d.job === "done"
+      ? `Set up at ${d.time}: it can be selected as the upscaler`
+      : d.job === "failed"
+        ? `${d.time}: ${d.text}`
+        : d.job === "cancelled"
+          ? `${d.time}: ${d.text}`
+          : d.job === "stopped"
+            ? "The last set-up stopped before it finished (hlx/logs/helix-dlss-setup.log)"
+            : "";
+  if (d.installed) return <Field label="HLX DLSS" description={last} focusable />;
+  return (
+    <Action
+      label="HLX DLSS"
+      description={
+        !d.available
+          ? `Cannot be set up from here: ${d.why}`
+          : d.game_running
+            ? "Not built on this PC yet: close the game first (building takes the CPU and memory it needs)"
+            : `Not set up yet. Kyty also does it by itself at the next game start: about 5 minutes, needs internet${last ? `. ${last}` : ""}`
+      }
+      button="Set up..."
+      disabled={!d.available || d.game_running}
+      onClick={start}
+    />
+  );
+}
+
+// MAKO FG's files (MAKO FG by Eugenio Segala; not part of KytyPS5-Native): the model Kyty's own MAKO FG runtime reads
+// (CC BY-NC 4.0), and MAKO FG's own program (mako-fg-host: binary only; the release's terms allow using and passing it
+// on unmodified, free of charge, for non-commercial purposes, to run MAKO FG models). Each is downloaded only when
+// asked, after its terms are shown and accepted: here, or where MAKO FG is chosen for a game (imagepipeline.tsx; Kyty's
+// Home menu does the same). Remove deletes it.
+export type MakoWhat = "model" | "program";
+export const makoStatus = (what: MakoWhat) => (what === "model" ? makoModelStatus() : makoProgramStatus());
+const makoName = (what: MakoWhat) => (what === "model" ? "MAKO FG model" : "Original MAKO FG program");
+const makoSize = (m: MakoModel) => (m.size >= 1024 * 1024 ? `${Math.round(m.size / (1024 * 1024))} MB` : `${Math.round(m.size / 1024)} KB`);
+
+// The terms dialog of a download. `exec` runs the job (the Setup tab's busy state, or directly); `then` runs after a
+// download that ended well.
+export const askMakoDownload = (
+  what: MakoWhat,
+  m: MakoModel,
+  exec: (label: string, job: () => Promise<void>) => unknown,
+  then?: () => void,
+) => {
+  const from = `from ${m.source.replace(/^https:\/\//, "")} (commit ${m.commit.slice(0, 9)}), each checked before it is used`;
+  const text =
+    what === "model"
+      ? `MAKO FG ${m.version} by Eugenio Segala: the two model files Kyty's MAKO frame generation reads, and their licence (${makoSize(m)}), ${from}. ` +
+        `They are not part of KytyPS5-Native and are licensed under Creative Commons Attribution-NonCommercial 4.0 ` +
+        `(${m.license_url}): non-commercial use only, with credit to the author. ` +
+        `Saved in ${m.path}; the Setup tab's MAKO FG files can remove them. Accept the licence and download?`
+      : `MAKO FG ${m.version} by Eugenio Segala: its own program (mako-fg-host), the model files it reads, its licence and ` +
+        `third-party notices (${makoSize(m)}), ${from}. ` +
+        `It is not part of KytyPS5-Native. The program is published in binary form only; its terms allow using it ` +
+        `unmodified, free of charge and for non-commercial purposes only, to run MAKO FG models. The model is licensed ` +
+        `under Creative Commons Attribution-NonCommercial 4.0: non-commercial use only, with credit to the author. ` +
+        `Kyty starts it as a separate program when "MAKO FG variant" is Original MAKO FG program. ` +
+        `Saved in ${m.path}; the Setup tab's MAKO FG files can remove it. Accept these terms and download?`;
+  confirm(makoName(what), text, "Accept and download", () =>
+    exec(makoName(what), async () => {
+      const r = await (what === "model" ? installMakoModel() : installMakoProgram());
+      toast(r.ok ? `${makoName(what)} downloaded (MAKO FG ${m.version})` : r.log || "failed");
+      if (r.ok) then?.();
+    }),
+  );
+};
+
+// One entry for both downloads: what is on this PC, a button each, and the release's terms.
+function MakoFilesRow({ view }: { view: PluginView }) {
+  const { busy, run } = view;
+  const [model, setModel] = useState<MakoModel | null>(null);
+  const [program, setProgram] = useState<MakoModel | null>(null);
+  useEffect(() => {
+    makoModelStatus().then(setModel, () => setModel(null));
+    makoProgramStatus().then(setProgram, () => setProgram(null));
+  }, [busy]);
+  if (!model && !program) return null;
+  const state = (m: MakoModel) =>
+    !m.installed ? "not downloaded" : m.ok ? `downloaded (${m.version})` : "the files differ from the ones downloaded: download again";
+  const remove = (what: MakoWhat, m: MakoModel) =>
+    confirm(
+      makoName(what),
+      what === "model"
+        ? `Delete MAKO FG's model from ${m.path}? MAKO frame generation with the Kyty variants stops working until it is downloaded again.`
+        : `Delete MAKO FG's program from ${m.path}? "MAKO FG variant: Original MAKO FG program" stops working until it is downloaded again.`,
+      "Delete",
+      () =>
+        run(makoName(what), async () => {
+          const r = await (what === "model" ? removeMakoModel() : removeMakoProgram());
+          toast(r.ok ? `${makoName(what)} removed` : r.log || "failed");
+        }),
+    );
+  const button = (what: MakoWhat, m: MakoModel | null) =>
+    m && (
+      <DialogButton
+        disabled={!!busy}
+        style={{ flex: 1, minWidth: 0 }}
+        onClick={() => (m.installed && m.ok ? remove(what, m) : askMakoDownload(what, m, run))}
+      >
+        {busy === makoName(what) ? "Working..." : `${what === "model" ? "Model" : "Program"}: ${m.installed && m.ok ? "remove" : "download..."}`}
+      </DialogButton>
+    );
+  const terms = program?.license_url || model?.license_url || MAKO_LICENSE_URL;
+  return (
+    <Field
+      label="MAKO FG files"
+      description={
+        (model ? `Model for the Kyty variants (${makoSize(model)}): ${state(model)}. ` : "") +
+        (program ? `Original MAKO FG program (${makoSize(program)}): ${state(program)}. ` : "") +
+        "MAKO FG by Eugenio Segala, not part of KytyPS5-Native, non-commercial use. Nothing is downloaded before you accept " +
+        "the terms; a game's page offers the same download where MAKO FG is chosen."
+      }
+      childrenLayout="below"
+    >
+      <Focusable flow-children="horizontal" style={{ display: "flex", gap: "0.6em" }}>
+        {button("model", model)}
+        {button("program", program)}
+        <DialogButton style={{ flex: 1, minWidth: 0 }} onClick={() => Navigation.NavigateToExternalWeb(terms)}>
+          Terms
+        </DialogButton>
+      </Focusable>
+    </Field>
   );
 }

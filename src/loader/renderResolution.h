@@ -16,8 +16,11 @@
 //   fixed:<H>   a render height of H lines at the current output, in every mode (kFixedHeights)
 //   no line     the title default (Default): as before this choice existed
 // A game with dynamic resolution (DRS) takes the value as an upper limit: its mode can allow less.
-// Backends: GTA VI 01.002.001's live render scale (runtimeLinker.cpp, loader/liveRenderScale.h) and Ghost of Yotei's
-// mapped resolution table (nativeUpscaler.cpp). Pure logic here, shared by the menu, the backends and the unit test.
+// A DRS title whose backend sets the lower limit too (PPSA07631: loader/renderDrsBounds.h) takes ",min:<H>" after any of
+// them ("game,min:720", "scale:75,min:540"): the lowest render height, one of kFloorHeights; without it the game's own.
+// Other backends ignore it.
+// Backends: PPSA38500's live render scale (01.002.001, 01.003.001) (runtimeLinker.cpp, loader/liveRenderScale.h) and the
+// resolution table of a title whose profile maps it (picture/titles/resolutionTable.h). Pure logic here, shared by the menu, the backends and the unit test.
 namespace RenderResolution {
 
 enum class Kind : int { Default = 0, Game = 1, Scale = 2, Fixed = 3 };
@@ -25,17 +28,31 @@ enum class Kind : int { Default = 0, Game = 1, Scale = 2, Fixed = 3 };
 struct Choice {
 	Kind kind  = Kind::Default;
 	int  value = 0; // Scale: percent; Fixed: height in lines
+	int  floor = 0; // DRS lower limit, a height in kFloorHeights; 0: the game's own
 
-	bool operator==(const Choice& o) const { return kind == o.kind && value == o.value; }
+	bool operator==(const Choice& o) const { return kind == o.kind && value == o.value && floor == o.floor; }
 	bool operator!=(const Choice& o) const { return !(*this == o); }
 };
 
-// Percent of the game's own size, largest first. Above 100 only where the game's memory plan allows it (GTA VI with
+// Percent of the game's own size, largest first. Above 100 only where the game's memory plan allows it (PPSA38500 with
 // its ultra-quality budget patch); a DRS title's mode caps it at 100 anyway.
 constexpr int kScaleSteps[] = {150, 115, 100, 90, 85, 80, 75, 67, 60, 50};
 // Render heights, largest first. All are levels of Ghost of Yotei's 128x72 grid (2160 - 72 * level): 0, 5, 7, 10, 12,
 // 15, 20.
 constexpr int kFixedHeights[] = {2160, 1800, 1656, 1440, 1296, 1080, 720};
+// The outputs below 4K that an upscaler of Kyty's can fill (the player's Upscale to, KYTY_UPSCALE_OUTPUT), largest first. The options of that row
+// (beta/image-options.json) are the same: image_pipeline_tests.
+constexpr int kReducedOutputs[] = {1800, 1440, 1080};
+// `lines` where it is one of them, else 0.
+constexpr int ReducedOutput(int lines) {
+	for (const int h: kReducedOutputs) {
+		if (h == lines) return h;
+	}
+	return 0;
+}
+// Lower limits a DRS title's floor row offers, largest first (Saros: its PS5 floor is 900p; 450p is what Scale 50 %
+// gave it before the floor had a row of its own).
+constexpr int kFloorHeights[] = {1296, 1080, 900, 810, 720, 648, 540, 450};
 // Wolverine 01.001.005's resolution table (RVA 0x9b7e7d0, 20-byte rows: u32 width, u32 height, three floats), largest
 // first; its DRS step s renders row s + kStepRow. Fixed heights there are these rows' (a step table, below).
 constexpr int kStepWidths[]  = {3840, 3584, 3328, 3072, 2816, 2560, 2304, 2048, 1920, 1792, 1664};
@@ -56,9 +73,29 @@ inline bool InList(const int* list, size_t n, int v) {
 	return false;
 }
 
-// "game", "scale:<N>" with N in kScaleSteps, "fixed:<H>" with H in kFixedHeights, kStepHeights or kTierHeights; anything
-// else is Default.
+// ",min:<H>" at the end of a value: H when it is one of kFloorHeights, else 0. `len` gets the length before it.
+inline int ParseFloor(const char* v, size_t* len) {
+	const char* m = v != nullptr ? std::strstr(v, ",min:") : nullptr;
+	if (len != nullptr) *len = v == nullptr ? 0 : m != nullptr ? static_cast<size_t>(m - v) : std::strlen(v);
+	if (m == nullptr) return 0;
+	char*      end = nullptr;
+	const long h   = std::strtol(m + 5, &end, 10);
+	return end != m + 5 && *end == '\0' && InList(kFloorHeights, std::size(kFloorHeights), static_cast<int>(h)) ? static_cast<int>(h) : 0;
+}
+
+// "game", "scale:<N>" with N in kScaleSteps, "fixed:<H>" with H in kFixedHeights, kStepHeights or kTierHeights, each
+// with an optional ",min:<H>" (ParseFloor); anything else is Default.
+inline Choice ParseBase(const char* v);
 inline Choice Parse(const char* v) {
+	size_t      len   = 0;
+	const int   floor = ParseFloor(v, &len);
+	if (v == nullptr) return {};
+	const std::string base(v, len);
+	Choice            c = ParseBase(base.c_str());
+	if (c.kind != Kind::Default) c.floor = floor;
+	return c;
+}
+inline Choice ParseBase(const char* v) {
 	Choice c;
 	if (v == nullptr) return c;
 	if (std::strcmp(v, "game") == 0) {
@@ -83,14 +120,17 @@ inline Choice Parse(const char* v) {
 	return c;
 }
 
-// The menu file's value ("" for Default: no line).
+// The menu file's value ("" for Default: no line; with a floor, Default is written as "game").
 inline std::string Key(const Choice& c) {
+	std::string k;
 	switch (c.kind) {
-		case Kind::Game: return "game";
-		case Kind::Scale: return "scale:" + std::to_string(c.value);
-		case Kind::Fixed: return "fixed:" + std::to_string(c.value);
-		default: return "";
+		case Kind::Game: k = "game"; break;
+		case Kind::Scale: k = "scale:" + std::to_string(c.value); break;
+		case Kind::Fixed: k = "fixed:" + std::to_string(c.value); break;
+		default: k = c.floor > 0 ? "game" : ""; break;
 	}
+	if (c.floor > 0) k += ",min:" + std::to_string(c.floor);
+	return k;
 }
 
 inline const char* KindName(Kind k) {
@@ -128,7 +168,7 @@ inline int Snap(const std::vector<int>& list, int value) {
 }
 
 // Right (step > 0): the next larger value; Left: the next smaller one. No wrap: a step is one change of the game's
-// render size (a reset in GTA VI). A value not in the list steps from where it would be.
+// render size (a reset in PPSA38500). A value not in the list steps from where it would be.
 inline int StepValue(const std::vector<int>& list, int value, int step) {
 	if (list.empty()) return value;
 	if (step > 0) {
@@ -234,7 +274,14 @@ inline int StepOfLevel(const StepMode& m, int level) {
 	return m.base + i;
 }
 
-// ---- A continuous scale (GTA VI: render size = output * scale, scale in [0.2, 1]) ----
+// ---- A continuous scale (PPSA38500: render size = output * scale, scale in [0.2, 1]) ----
+// The scale the rows' percentages and Game refer to: the game's own. A start with a Kyty upscaler has the setter patched
+// to its render preset's scale (gamePatch.cpp, KYTY_RENDER_PRESET_PATCH), which the run script already picked from this
+// row (gaps.md G39); taking that as the base applied the percent twice (Scale 50 % running 720p was labelled
+// "100 % · 720p", 50 % came to 432p: gaps.md G61). With the patch the base is the PS5's shipped scale.
+inline double BaseScale(double setter_scale, double ps5_scale, bool preset_patched) {
+	return preset_patched && ps5_scale > 0 ? ps5_scale : setter_scale;
+}
 // The scale for a choice: Scale is a percent of the game's start scale, Fixed a height at `output_h`; Game and Default
 // the game's start scale. Kept inside [0.2, max_scale].
 inline double ScaleFor(const Choice& c, double game_scale, double max_scale, int output_h) {
@@ -346,6 +393,19 @@ inline std::string StatusLine(const std::string& mode, int ps5_h, bool ps5_upto,
 		out += (out.empty() ? "" : " \xc2\xb7 ") + p;
 	}
 	return out;
+}
+
+// The two help texts of a title whose dynamic resolution takes bounds (renderDrsBounds.h): `lo` and `hi`, its own on a PS5, and `out`, what they are a share of.
+inline std::string BoundsNote(int lo, int hi, int out) {
+	const std::string range = std::to_string(lo) + "p to " + std::to_string(hi) + "p";
+	std::string       n     = "Changes now. The game's resolution is dynamic (" + range + " on a PS5): Scale and Fixed set the upper limit, the Lowest row the lower one. ";
+	if (hi < out) n += "Above " + std::to_string(hi) + "p the game allocates larger render buffers once. ";
+	return n + "The game's own upscaler, or the one chosen in its place, makes the full picture from it.";
+}
+inline std::string LowestNote(int lo) {
+	return "Lowest: the smallest size the game's dynamic resolution may drop to when a scene is heavy (" + std::to_string(lo) +
+	       "p on a PS5). Lower keeps the frame rate up in heavy scenes with a softer picture; higher keeps the picture sharper and lets "
+	       "the frame rate drop. Never above the upper limit. Changes now; kept for the next start.";
 }
 
 } // namespace RenderResolution

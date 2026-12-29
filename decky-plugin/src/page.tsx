@@ -10,6 +10,7 @@ import {
   Field,
   Focusable,
   Tabs,
+  TextField,
   ToggleField,
   useParams,
 } from "@decky/ui";
@@ -24,22 +25,27 @@ import {
   setAudioDefault,
   setGamesDir,
   setHdr,
+  setLanguageDefault,
   setPluginKeep,
+  setUserName,
   setVblankDefault,
   toast,
   usePlugin,
 } from "./api";
-import { openControllers, openFlags, openGame } from "./routes";
+import { openControllers, openFlags, openGame, openSteamPage } from "./routes";
 import { PcRows } from "./pc";
 import { Action, SetupRows } from "./setup";
 import { setTrophiesInSteam, showTrophies } from "./trophies";
+import { CONSOLE_LANGUAGES } from "./languages";
 
 // Under Steam's header, by the size Steam sets for it. A page that scrolls by itself also ends above
 // Steam's footer (the button hints): a row under it could not be scrolled into view. Tabs leave that
-// room on their own.
+// room on their own. Clipped: Tabs slide the next tab in from the right, and R1 pressed inside a tab
+// put the focus on a row still outside the screen, so Steam scrolled its whole window sideways to it.
 export const Screen = ({ children, tabs }: { children: ReactNode; tabs?: boolean }) => (
   <div
     style={{
+      overflow: "clip",
       marginTop: "var(--basicui-header-height, 40px)",
       height: tabs
         ? "calc(100% - var(--basicui-header-height, 40px))"
@@ -97,16 +103,19 @@ function GamesTab({ view, state }: { view: PluginView; state: State }) {
         {!state.kyty_installed && <Field label="Install KytyPS5-Native first" description="On the Setup tab" focusable />}
         {state.games.map((g) =>
           inSteam(added[g.title_id] ?? g.appid) ? (
-            <Field
-              key={g.title_id}
-              label={g.name}
-              description={about(g)}
-              focusable
-              highlightOnFocus
-              onActivate={() => openGame(g.title_id)}
-              onClick={() => openGame(g.title_id)}
-            >
-              <FaChevronRight style={{ opacity: 0.5 }} />
+            // In Steam's library: a button opens its Steam page; the arrow opens the game's page here.
+            <Field key={g.title_id} label={g.name} description={about(g)} childrenContainerWidth="max">
+              <Focusable flow-children="horizontal" style={{ display: "flex", gap: "0.5em", justifyContent: "flex-end" }}>
+                <DialogButton
+                  style={{ minWidth: "10em", width: "auto" }}
+                  onClick={() => openSteamPage(added[g.title_id] ?? g.appid)}
+                >
+                  Steam page
+                </DialogButton>
+                <DialogButton style={{ minWidth: "3em", width: "3em", padding: 0 }} onClick={() => openGame(g.title_id)}>
+                  <FaChevronRight />
+                </DialogButton>
+              </Focusable>
             </Field>
           ) : (
             // Not in Steam's library (removed there, or not made yet): a button adds it; the arrow opens the game's page.
@@ -175,6 +184,9 @@ const AUDIO_MODES: [string, string][] = [
 
 // The settings for every game; a game's own page can set some of them for that game.
 function SettingsTab({ view, state }: { view: PluginView; state: State }) {
+  // The PS5 user name row: Custom picked with no name saved yet, and the text being typed (null: the saved one).
+  const [nameEntry, setNameEntry] = useState(false);
+  const [nameText, setNameText] = useState<string | null>(null);
   const { busy, run } = view;
   return (
     <Scroll>
@@ -193,17 +205,17 @@ function SettingsTab({ view, state }: { view: PluginView; state: State }) {
           }
         />
         <DropdownItem
-          label="Refresh rate"
+          label="Screen refresh rate for games"
           description={
-            "The rate Kyty gives games, for every game (a game's page can set its own). Kyty paces the frames on it. " +
-            "Screen: 120 Hz on a screen running at 120 Hz, else 60. 120 Hz reaches a game only if the game supports " +
-            "the PS5's 120 Hz mode; otherwise it runs at 60. Applies from the next game start"
+            "What games believe your screen can do. At 120 Hz some games offer 40 or 120 fps modes; the others stay at 60. " +
+            "90 Hz is not a PS5 rate: every game gets it, and some may run too fast. " +
+            "Leave it on Screen unless a game misbehaves. Applies from the next game start."
           }
           rgOptions={VBLANK_RATES.map(([data, label]) => ({ data, label }))}
           selectedOption={state.vblank}
           disabled={!!busy}
           onChange={(option) =>
-            run("Refresh rate", async () => {
+            run("Screen refresh rate for games", async () => {
               const r = await setVblankDefault(option.data);
               if (!r.ok) toast(r.log || "failed");
             })
@@ -224,6 +236,88 @@ function SettingsTab({ view, state }: { view: PluginView; state: State }) {
           onChange={(option) =>
             run("Audio", async () => {
               const r = await setAudioDefault(option.data);
+              if (!r.ok) toast(r.log || "failed");
+            })
+          }
+        />
+      </DialogControlsSection>
+      <DialogControlsSection>
+        <DialogControlsSectionHeader>Console</DialogControlsSectionHeader>
+        <DropdownItem
+          label="PS5 user name"
+          description={
+            "The player name games see: some show it or write it into their saves' descriptions. At most 16 bytes; a " +
+            "longer name is cut. Applies from the next game start"
+          }
+          rgOptions={[
+            { data: "kyty", label: "Kyty" },
+            { data: "steam", label: state.user_name.steam ? `Steam name (${state.user_name.steam})` : "Steam name (none found)" },
+            { data: "custom", label: state.user_name.custom ? `Custom (${state.user_name.custom})` : "Custom" },
+          ]}
+          selectedOption={nameEntry ? "custom" : state.user_name.mode}
+          disabled={!!busy}
+          onChange={(option) => {
+            // Custom with no name entered yet: nothing to switch to until one is saved in the field below.
+            setNameEntry(option.data === "custom" && !state.user_name.custom);
+            if (option.data === "custom" && !state.user_name.custom) return;
+            run("PS5 user name", async () => {
+              const r = await setUserName(option.data);
+              if (!r.ok) toast(r.log || "failed");
+            });
+          }}
+        />
+        {(nameEntry || state.user_name.mode === "custom") && (
+          <Field
+            label="Custom name"
+            description={
+              nameEntry
+                ? "Not in use yet: enter a name and save it. Until then games see " +
+                  (state.user_name.mode === "steam" ? "the Steam name" : "Kyty")
+                : undefined
+            }
+            childrenContainerWidth="max"
+          >
+            <Focusable style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+              <TextField
+                value={nameText ?? state.user_name.custom}
+                disabled={!!busy}
+                onChange={(e) => setNameText(e.currentTarget.value)}
+              />
+              <DialogButton
+                style={{ minWidth: "90px", width: "auto" }}
+                disabled={!!busy || !(nameText ?? "").trim() || (nameText ?? "").trim() === state.user_name.custom}
+                onClick={() =>
+                  run("PS5 user name", async () => {
+                    const typed = (nameText ?? "").trim();
+                    const r = await setUserName("custom", typed);
+                    if (!r.ok) {
+                      toast(r.log || "failed");
+                      return;
+                    }
+                    setNameEntry(false);
+                    setNameText(null);
+                    if (r.name !== typed) toast(`Name cut to 16 bytes: ${r.name}`);
+                  })
+                }
+              >
+                Save
+              </DialogButton>
+            </Focusable>
+          </Field>
+        )}
+        <DropdownItem
+          label="Console language"
+          description={
+            "The language games are told the console is set to, for every game (a game's page can set its own). " +
+            "Steam's language is the default. A game uses it only if it has that language. " +
+            "Applies from the next game start"
+          }
+          rgOptions={[{ data: "steam", label: "Steam's language" }, ...CONSOLE_LANGUAGES.map(([data, label]) => ({ data, label }))]}
+          selectedOption={state.language}
+          disabled={!!busy}
+          onChange={(option) =>
+            run("Console language", async () => {
+              const r = await setLanguageDefault(option.data);
               if (!r.ok) toast(r.log || "failed");
             })
           }
@@ -291,9 +385,9 @@ function PluginsTab({ view, state }: { view: PluginView; state: State }) {
         <Field
           label="Turned off while a game runs"
           description={
-            "Steam is unloaded while a game runs, but Decky plugins keep running and hold memory the game needs. " +
-            "They are turned off at the start (the way Decky's own menu does) and back on when you leave the game. " +
-            "Turn one on here to leave it running. This Decky plugin always stays on"
+            "Steam is unloaded while a game runs, but Decky and its plugins would keep running and hold memory the game " +
+            "needs. They are stopped at the start and come back when you leave the game. " +
+            "Turn one on here to leave it running; Decky and this plugin then stay on too"
           }
         />
         {state.plugins.length === 0 && <Field label="No other Decky plugin installed" />}

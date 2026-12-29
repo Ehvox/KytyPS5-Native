@@ -1,5 +1,7 @@
 #include "common/additionalContent.h"
+#include "common/appOverlay.h"
 #include "common/archive.h"
+#include "common/childLauncher.h"
 #include "common/common.h"
 #include "common/file.h"
 #include "common/mallocTuning.h"
@@ -12,12 +14,14 @@
 #include "graphics/presentation/exitVideo.h"
 #include "graphics/presentation/progressScreen.h"
 #include "kytyGitVersion.h"
+#include "loader/vrSupport.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <magic_enum.hpp>
 
@@ -28,12 +32,21 @@ static void PrintUsage() {
 	::printf("%s, %s, ver = %s, git = %s, date = %s\n",
 	         KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release", KYTY_TOOLCHAIN, KYTY_VERSION,
 	         KYTY_GIT_VERSION, __DATE__);
+#ifdef KYTY_ENABLE_PKG
+	::printf("kyty_emulator --game <dir|elf|zar|pkg|fpkg> [options]\n\n");
+#else
 	::printf("kyty_emulator --game <dir|elf|zar> [options]\n\n");
+#endif
 	::printf("Options:\n");
+#ifdef KYTY_ENABLE_PKG
+	::printf("  --game <dir|elf|zar|pkg|fpkg>        Game directory, ELF, ZArchive, or PS5 PKG/FPKG to load.\n");
+#else
 	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive to load.\n");
+#endif
 	::printf("  --game-patch <json|xml>              ETAHen cheat file, or a PS Patch System XML file (patches on: <file>.enabled).\n");
 	::printf("  --list-addon-labels <dir> <title>    List installed DLC entitlement labels and exit.\n");
 	::printf("  --list-activities <dir|elf|zar>       List activity IDs and exit.\n");
+	::printf("  --supports-vr <dir|elf|zar>          Say yes or no and exit.\n");
 	::printf("  --zar-cat <zar> <file>               Write a file from a ZArchive to stdout and exit.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
 	::printf(
@@ -61,14 +74,10 @@ static void PrintUsage() {
 	::printf(
 	    "  --stretch                            Stretch the image to the window. Default: off.\n");
 	::printf("  --no-splash                          Disable the startup splash screen.\n");
-	::printf("  --vr                                 Enable the virtual VR headset.\n");
+	::printf("  --vr                                 Allow a VR headset (docs/VR.md).\n");
+	::printf("  --vr-auto                            The same for a title that supports VR only.\n");
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
-	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
-	         "                                       DLSS, or FSR. Default: Linear.\n");
-	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
-	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
-	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>|auto        Output refresh rate. Default: auto (the display's: 120 on a display of\n"
@@ -77,30 +86,12 @@ static void PrintUsage() {
 	::printf("  --vulkan-validation                  Enable Vulkan validation.\n");
 	::printf("  --network-connected                  Use the host local network.\n");
 	::printf("  --emulate-psn                        Simulate PSN sign-in for compatibility.\n");
-	::printf("  --gpu-assisted-validation            Bounds-check shader accesses on the GPU.\n"
-	         "                                       Implies --vulkan-validation; very slow.\n");
-	::printf("  --shader-validation                  Enable shader validation.\n");
-	::printf("  --shader-cache                       Keep compiled shaders and pipelines between boots.\n");
-	::printf("  --tessellation                      Draw tessellation patches; skipped by default.\n");
-	::printf("  --occlusion-queries                  Count occlusion query samples on the GPU.\n");
-	::printf("  --relaxed-shader-float               Native GPU float ops in shaders; faster, can be inaccurate.\n");
-	::printf("  --native-rt                          Use native RT on the GPU.\n");
-	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
-	::printf("  --shader-log-direction <value>       Silent, Console, or File.\n");
-	::printf("  --shader-log-folder <path>           Shader log output folder.\n");
 	::printf("  --command-buffer-dump                Enable command buffer dumps.\n");
 	::printf("  --command-buffer-dump-folder <path>  Command buffer dump folder.\n");
 	::printf("  --graphics-debug-dump                Enable graphics debug dumps.\n");
 	::printf("  --printf-direction <value>           Silent, Console, or File.\n");
 	::printf("  --printf-output-file <path>          Guest printf output file.\n");
 	::printf("  --profile                            Enable the Tracy profiler.\n");
-	::printf("  --spirv-debug-printf                 Enable SPIR-V debug printf.\n");
-	::printf("  --readback-linear-images             Read back writable linear images on submit.\n");
-	::printf("  --readback-tiled-images              Read back small writable tiled images on submit.\n");
-	::printf("  --readback-storage-images            Read back storage images on GL2 writeback.\n");
-	::printf("  --sync-raw-image-buffers             Synchronize raw reads of GPU images.\n");
-	::printf(
-	    "  --flush-draws <num>                  Submit GPU work every <num> draws; 0 is off.\n");
 	::printf("  --no-trophy-notifications            Disable trophy unlock toasts and their sound.\n");
 	::printf(
 	    "  --trophy-duration <seconds>          Trophy toast duration, 5-10. Default: 6.\n");
@@ -108,9 +99,6 @@ static void PrintUsage() {
 	::printf("  --playgo-hack                        Report 1000 PlayGo chunks without chunk metadata (or KYTY_PLAYGO_HACK=1).\n");
 	::printf("  --skip-notice-screen                 Skip startup logos and notices in supported games.\n");
 	::printf("  --launch-activity <id>               Launch into this activity (1-32 printable ASCII chars).\n");
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	::printf("  --redzone                            Protect the guest SysV red zone.\n");
-#endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n");
 	::printf("  --rd                                 Enable RenderDoc capture.\n");
 }
@@ -208,35 +196,20 @@ static constexpr Flag FLAGS[] = {
     {"--stretch", &ConfigOptions::stretch_enabled},
     {"--no-splash", &ConfigOptions::splash_enabled, false},
     {"--vr", &ConfigOptions::vr_enabled},
+    {"--vr-auto", &ConfigOptions::vr_if_supported},
     {"--trinity", &ConfigOptions::pro_enabled},
     {"--amd-cpu", &ConfigOptions::amd_cpu_enabled},
     {"--guest-tsc", &ConfigOptions::guest_tsc_enabled},
     {"--network-connected", &ConfigOptions::network_connected},
     {"--emulate-psn", &ConfigOptions::psn_emulation_enabled},
     {"--vulkan-validation", &ConfigOptions::vulkan_validation_enabled},
-    {"--gpu-assisted-validation", &ConfigOptions::gpu_assisted_validation_enabled},
-    {"--shader-validation", &ConfigOptions::shader_validation_enabled},
-    {"--shader-cache", &ConfigOptions::shader_cache_enabled},
-    {"--tessellation", &ConfigOptions::tessellation_enabled},
-    {"--occlusion-queries", &ConfigOptions::occlusion_queries_enabled},
-    {"--relaxed-shader-float", &ConfigOptions::relaxed_shader_float},
-    {"--native-rt", &ConfigOptions::native_rt},
-    {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},
     {"--graphics-debug-dump", &ConfigOptions::graphics_debug_dump_enabled},
     {"--profile", &ConfigOptions::profiler_enabled},
-    {"--spirv-debug-printf", &ConfigOptions::spirv_debug_printf_enabled},
-    {"--readback-linear-images", &ConfigOptions::readback_linear_images},
-    {"--readback-tiled-images", &ConfigOptions::readback_tiled_images},
-    {"--readback-storage-images", &ConfigOptions::readback_storage_images},
-    {"--sync-raw-image-buffers", &ConfigOptions::sync_raw_image_buffers},
     {"--no-trophy-notifications", &ConfigOptions::trophy_enabled, false},
     {"--perf-overlay", &ConfigOptions::perf_overlay_enabled},
     {"--playgo-hack", &ConfigOptions::playgo_hack_enabled},
     {"--skip-notice-screen", &ConfigOptions::skip_notice_screen},
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-    {"--redzone", &ConfigOptions::red_zone_protection_enabled},
-#endif
 };
 
 static bool IsValidActivityId(std::string_view id) {
@@ -258,6 +231,13 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 
 		if (const auto* flag = std::ranges::find(FLAGS, arg, &Flag::name); flag != std::end(FLAGS)) {
 			options.config.*flag->field = flag->value;
+			continue;
+		}
+
+		// Options of the Vulkan renderer, which is gone. Launchers and settings files of before still pass them.
+		constexpr const char* kGoneFlags[] = {"--gpu-assisted-validation", "--shader-validation", "--shader-cache", "--tessellation", "--occlusion-queries", "--relaxed-shader-float", "--native-rt", "--lod-stats", "--spirv-debug-printf", "--readback-linear-images", "--readback-tiled-images", "--readback-storage-images", "--sync-raw-image-buffers"};
+		if (std::ranges::find(kGoneFlags, arg) != std::end(kGoneFlags)) {
+			::printf("%s is not used any more\n", arg.c_str());
 			continue;
 		}
 
@@ -300,12 +280,16 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 
 				options.elf = std::filesystem::path("/app0") / path.filename();
 			} else {
+#ifdef KYTY_ENABLE_PKG
+				::printf("--game must point to an existing directory, ELF, archive, or PKG: %s\n",
+#else
 				::printf("--game must point to an existing directory, ELF, or archive: %s\n",
+#endif
 				         value.c_str());
 				return false;
 			}
 		} else if (arg == "--guest-exec") {
-			options.elf = Common::PathFromUtf8(Common::FixFilenameSlash(value));
+			options.title_elf = std::exchange(options.elf, Common::PathFromUtf8(Common::FixFilenameSlash(value)));
 			options.config.guest_arguments.assign(argv + i + 1, argv + argc);
 			break;
 		} else if (arg == "--game-patch") {
@@ -397,21 +381,10 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid present mode: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--pssr-upscaler") {
-			if (!ParseEnum(value, options.config.pssr_upscaler)) {
-				::printf("invalid PSSR upscaler: %s\n", value.c_str());
-				return false;
-			}
-		} else if (arg == "--dlss-folder") {
-			options.config.dlss_folder = Common::PathFromUtf8(value);
-		} else if (arg == "--dlss-preset") {
-			if (value.size() != 1 || value[0] < 'A' || value[0] > 'O') {
-				::printf("invalid DLSS preset: %s\n", value.c_str());
-				return false;
-			}
-			options.config.dlss_preset = static_cast<uint32_t>(value[0] - 'A' + 1);
-		} else if (arg == "--fsr-folder") {
-			options.config.fsr_folder = Common::PathFromUtf8(value);
+		} else if (arg == "--pssr-upscaler" || arg == "--dlss-folder" || arg == "--dlss-preset" || arg == "--fsr-folder" ||
+		           arg == "--flush-draws" || arg == "--shader-log-direction" || arg == "--shader-log-folder") {
+			// Options of the Vulkan renderer with a value.
+			::printf("%s is not used any more\n", arg.c_str());
 		} else if (arg == "--gpu") {
 			if (!ParseInt32(value, options.config.gpu_index)) {
 				::printf("invalid gpu index: %s\n", value.c_str());
@@ -426,11 +399,6 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			} else {
 				options.config.vblank_frequency_auto = false;
 			}
-		} else if (arg == "--flush-draws") {
-			if (!ParseUint32(value, options.config.flush_draws)) {
-				::printf("invalid draw count: %s\n", value.c_str());
-				return false;
-			}
 		} else if (arg == "--trophy-duration") {
 			if (!ParseUint32(value, options.config.trophy_duration_seconds)) {
 				::printf("invalid trophy duration: %s\n", value.c_str());
@@ -441,13 +409,6 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid console language: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--shader-log-direction") {
-			if (!ParseEnum(value, options.config.shader_log_direction)) {
-				::printf("invalid shader log direction: %s\n", value.c_str());
-				return false;
-			}
-		} else if (arg == "--shader-log-folder") {
-			options.config.shader_log_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--command-buffer-dump-folder") {
 			options.config.command_buffer_dump_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--printf-direction") {
@@ -470,22 +431,37 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		}
 	}
 
-	if (options.config.gpu_assisted_validation_enabled) {
-		options.config.vulkan_validation_enabled = true;
-	}
-
 	return show_help || (!options.app0_dir.empty() && !options.elf.empty());
 }
 
 // `kyty_emulator --zar-cat <zar> <file>`: writes a file from a ZArchive to stdout. The Decky plugin and
-// the launch wrapper read a packed game's sce_sys (param.json, icon0.png, pic0.png) with it.
+// the launch wrapper read a packed game's sce_sys (param.json, icon0.png, pic0.png) and eboot.bin with it.
+// The file is the one the game would get: the app overlay's (common/appOverlay.h) when the archive has one with
+// this file, said on stderr; KYTY_APP0_OVERLAY=0 reads the archive alone.
 static int ZarCat(const char* archive, const char* member) {
+	std::vector<char> buf(1u << 20u);
+	const auto        over =
+	    Common::AppOverlayFile(Common::AppOverlayForGame(Common::MakeArchivePath(Common::PathFromUtf8(archive))), member);
+	if (Common::File host; !over.empty() && host.Open(over, Common::File::Mode::Read)) {
+		std::fprintf(stderr, "zar-cat: %s from the app overlay %s\n", member, Common::PathToString(over).c_str());
+		for (;;) {
+			uint32_t got = 0;
+			host.Read(buf.data(), static_cast<uint32_t>(buf.size()), &got);
+			if (got == 0) {
+				host.Close();
+				return 0;
+			}
+			if (std::fwrite(buf.data(), 1, got, stdout) != got) {
+				host.Close();
+				return 1;
+			}
+		}
+	}
 	auto file = Common::OpenArchiveFile(Common::MakeArchivePath(archive, member));
 	if (file == nullptr) {
 		std::fprintf(stderr, "%s: no %s\n", archive, member);
 		return 1;
 	}
-	std::vector<char> buf(1u << 20u);
 	for (;;) {
 		uint32_t got = 0;
 		file->Read(buf.data(), static_cast<uint32_t>(buf.size()), &got);
@@ -498,13 +474,30 @@ static int ZarCat(const char* archive, const char* member) {
 	}
 }
 
+// `kyty_emulator --supports-vr <dir|elf|zar>`: "yes" or "no" as the last line, for the Decky plugin. 1: not readable.
+static int SupportsVr(const char* game) {
+	const auto path       = Common::PathFromUtf8(Common::FixFilenameSlash(game));
+	const bool directory  = File::IsDirectoryExisting(path);
+	const bool archive    = !directory && Common::IsSupportedArchive(path);
+	const auto executable = directory || archive ? Common::AppFile(archive ? Common::MakeArchivePath(path) : path, "eboot.bin") : path;
+	const auto supports   = Loader::SupportsVr(executable);
+	if (!supports) {
+		std::fprintf(stderr, "%s: no executable that can be read\n", game);
+		return 1;
+	}
+	std::puts(*supports ? "yes" : "no");
+	return 0;
+}
+
 static int ListActivities(const char* game) {
 	const auto path = Common::PathFromUtf8(Common::FixFilenameSlash(game));
 	auto root       = path;
 	if (!File::IsDirectoryExisting(path)) {
 		root = Common::IsSupportedArchive(path) ? Common::MakeArchivePath(path) : path.parent_path();
 	}
-	for (const auto& id: Common::Trophies::LoadActivityIds(root / Common::Trophies::UdsPackagePath(0))) {
+	const auto uds_rel = Common::Trophies::UdsPackagePath(0);
+	const auto over    = Common::AppOverlayFile(Common::AppOverlayForGame(root), Common::PathToGenericString(uds_rel));
+	for (const auto& id: Common::Trophies::LoadActivityIds(over.empty() ? root / uds_rel : over)) {
 		if (IsValidActivityId(id)) {
 			std::puts(id.c_str());
 		}
@@ -522,6 +515,9 @@ static int Main(int argc, char* argv[]) {
 	if (argc == 4 && std::string_view(argv[1]) == "--zar-cat") {
 		return ZarCat(argv[2], argv[3]);
 	}
+	if (argc == 3 && std::string_view(argv[1]) == "--supports-vr") {
+		return SupportsVr(argv[2]);
+	}
 	if (argc == 3 && std::string_view(argv[1]) == "--list-activities") {
 		return ListActivities(argv[2]);
 	}
@@ -531,7 +527,6 @@ static int Main(int argc, char* argv[]) {
 		}
 		return 0;
 	}
-	Libs::Graphics::NativeGpu::ApplyNativeDefaults();
 	InitializeThreads();
 
 	RunOptions options;
@@ -552,35 +547,12 @@ static int Main(int argc, char* argv[]) {
 		return 0;
 	}
 
+	// Before anything opens the GPU or sets up guest memory.
+	Libs::Graphics::NativeGpu::ApplyNativeDefaults();
 	Run(options);
 
 	return 0;
 }
-
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-
-int wmain(int argc, wchar_t* argv[]) {
-    std::vector<std::string> utf8_args;
-    utf8_args.reserve(static_cast<size_t>(argc));
-
-    for (int index = 0; index < argc; index++) {
-        const std::wstring_view wide(argv[index]);
-        const std::u16string utf16(wide.begin(), wide.end());
-
-        utf8_args.push_back(Common::Utf16ToUtf8(utf16));
-    }
-
-    std::vector<char*> utf8_argv;
-    utf8_argv.reserve(utf8_args.size());
-
-    for (auto& argument: utf8_args) {
-        utf8_argv.push_back(argument.data());
-    }
-
-    return Main(argc, utf8_argv.data());
-}
-
-#else
 
 int main(int argc, char* argv[]) {
 	// Line by line: a run that stops by a signal or a fault must not lose what is still in the buffer.
@@ -589,8 +561,11 @@ int main(int argc, char* argv[]) {
 	Common::Process::LiftCpuLimits();
 	// Before any thread: the opt-in fixed mmap threshold (KYTY_MALLOC_MMAP_THRESHOLD).
 	Common::Process::ApplyMallocTuning();
+	// Before any thread and before the GPU is opened: the process that starts the upscaler's helper and others in play. (Not for
+	// the short calls, --zar-cat and the like.)
+	if (std::any_of(argv, argv + argc, [](const char* a) { return a != nullptr && std::string_view(a) == "--game"; })) {
+		Common::ChildLauncher::Start(argc, argv);
+	}
 
     return Main(argc, argv);
 }
-
-#endif

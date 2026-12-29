@@ -1,8 +1,11 @@
 #include "kernel/eventQueue.h"
+#include "kernel/consoleRules.h"
 #include "kernel/longWait.h"
 #include "graphics/native_gpu/nativeShadow.h"
 
+#include "common/dipRecorder.h"
 #include "common/assert.h"
+#include "common/cancelWait.h"
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -26,7 +29,6 @@ LIB_NAME("libkernel", "libkernel");
 constexpr uint16_t EV_ADD     = 0x01;
 constexpr uint16_t EV_ONESHOT = 0x10;
 constexpr uint16_t EV_CLEAR   = 0x20;
-constexpr uint16_t EV_ERROR   = 0x4000;
 
 static std::unordered_map<KernelEqueue, KernelEqueueRef> g_equeues;
 static Common::Mutex                                     g_equeues_mutex;
@@ -51,6 +53,7 @@ public:
 	void Close();
 
 private:
+	void OrderUserEvents();
 	void TriggerExpiredTimers(uint64_t now_ns);
 	bool GetNextTimerWaitMicros(uint64_t now_ns, uint32_t* wait_micros) const;
 
@@ -59,6 +62,7 @@ private:
 	Common::CondVar              m_cond_var;
 	std::string                  m_name;
 	KernelEqueue                 m_handle = KERNEL_EQUEUE_INVALID;
+	uint64_t                     m_user_order = 0;
 	bool                         m_closed = false;
 };
 
@@ -83,6 +87,32 @@ void KernelEqueuePrivate::Close() {
 	m_cond_var.SignalAll();
 }
 
+// A console reports the user events that are set in the order they were triggered; one that stays set goes behind the
+// others once it is reported. (How they stand among events of other kinds is not measured: they go behind them.)
+void KernelEqueuePrivate::OrderUserEvents() {
+	uint64_t last     = 0;
+	bool     in_order = true;
+	for (const auto& event: m_events) {
+		if (event.triggered && event.event.filter == KERNEL_EVFILT_USER) {
+			in_order = in_order && event.user_order > last;
+			last     = event.user_order;
+		}
+	}
+	if (in_order || !ConsoleRuleApplies(ConsoleRule::UserEventOrder)) {
+		return;
+	}
+	std::vector<std::list<KernelEqueueEvent>::iterator> set;
+	for (auto it = m_events.begin(); it != m_events.end(); ++it) {
+		if (it->triggered && it->event.filter == KERNEL_EVFILT_USER) {
+			set.push_back(it);
+		}
+	}
+	std::sort(set.begin(), set.end(), [](const auto& a, const auto& b) { return a->user_order < b->user_order; });
+	for (const auto& it: set) {
+		m_events.splice(m_events.end(), m_events, it);
+	}
+}
+
 int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 	Common::LockGuard lock(m_mutex);
 
@@ -92,6 +122,7 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 	}
 
 	TriggerExpiredTimers(Common::SteadyNs());
+	OrderUserEvents();
 
 	int ret = 0;
 
@@ -99,7 +130,11 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 		auto& event = *it;
 		bool  erase = false;
 		while (event.triggered) {
-			ev[ret++] = event.event;
+			ev[ret] = event.event;
+			if (ConsoleRulesOn()) { // EV_ADD is an order, not a state, and does not come back (a PS5 Pro 11.60, our own probe)
+				ev[ret].flags &= static_cast<uint16_t>(~EV_ADD);
+			}
+			ret++;
 			if (event.event.filter == KERNEL_EVFILT_GRAPHICS && ::Libs::Graphics::NativeGpu::WwatchArmed()) {
 				::Libs::Graphics::NativeGpu::WwatchPick(event.event.ident, static_cast<uint64_t>(event.event.data),
 				                                        static_cast<uint32_t>(event.event.fflags));
@@ -115,6 +150,9 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 				event.triggered    = false;
 				event.event.fflags = 0;
 				event.event.data   = 0;
+			}
+			if (event.triggered && event.event.filter == KERNEL_EVFILT_USER) {
+				event.user_order = ++m_user_order;
 			}
 
 			if (!event.pending_events.empty()) {
@@ -260,6 +298,9 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
 	if (it != m_events.end()) {
 		auto& event = *it;
 
+		if (!event.triggered && filter == KERNEL_EVFILT_USER) {
+			event.user_order = ++m_user_order;
+		}
 		if (event.filter.trigger_func != nullptr) {
 			event.filter.trigger_func(&event, trigger_data);
 		} else {
@@ -380,6 +421,7 @@ int KYTY_SYSV_ABI KernelTriggerEvent(KernelEqueue eq, uintptr_t ident, int16_t f
 		return KERNEL_ERROR_EBADF;
 	}
 
+	Common::DipRecorder::Signal(reinterpret_cast<const void*>(eq));
 	return owner->TriggerEvent(ident, filter, trigger_data);
 }
 
@@ -458,16 +500,12 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	     (timo == nullptr ? "inf" : fmt::format("{}", *timo).c_str()),
 	     Common::Thread::GetThreadIdUnique());
 
-	if (timo == nullptr) {
-		*out = owner->WaitForEvents(ev, num, 0);
-	}
-
-	if (timo != nullptr) {
-		if (*timo == 0) {
-			*out = owner->GetTriggeredEvents(ev, num);
-		} else {
-			*out = owner->WaitForEvents(ev, num, *timo);
-		}
+	if (timo != nullptr && *timo == 0) {
+		*out = owner->GetTriggeredEvents(ev, num);
+	} else {
+		// A cancellation point, as FreeBSD's kevent(2) is. A canceled thread gives back its share of the queue.
+		Common::SleepOrCancel([&] { *out = owner->WaitForEvents(ev, num, timo == nullptr ? 0 : *timo); },
+		                      [](void* arg) { static_cast<KernelEqueueRef*>(arg)->reset(); }, &owner);
 	}
 
 	if (*out == KERNEL_ERROR_EBADF) {
@@ -705,11 +743,12 @@ void* KYTY_SYSV_ABI KernelGetEventUserData(const KernelEvent* ev) {
 int KYTY_SYSV_ABI KernelGetEventError(const KernelEvent* ev) {
 	PRINT_NAME();
 
-	if (ev != nullptr && (ev->flags & EV_ERROR) != 0) {
-		return static_cast<int>(ev->data);
+	// fflags is the error's number; flags and data have no say. Flips and GPU interrupts carry a count of occurrences in
+	// their fflags here, where a console's have 0: no error either.
+	if (ev == nullptr || ev->fflags == 0 || ev->filter == KERNEL_EVFILT_VIDEO_OUT || ev->filter == KERNEL_EVFILT_GRAPHICS) {
+		return OK;
 	}
-
-	return 0;
+	return static_cast<int>(0x80020000u | ev->fflags);
 }
 
 } // namespace Libs::LibKernel::EventQueue

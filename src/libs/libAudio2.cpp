@@ -1,10 +1,14 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/askCount.h"
 #include "common/liveFlags.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "kernel/pthread.h"
+#include "libs/ambisonicsDecoder.h"
 #include "libs/audio.h"
+#include "libs/audioCounts.h"
+#include "libs/audioHeadphones.h"
 #include "libs/audio_internal.h"
 #include "libs/padPorts.h"
 #include "libs/errno.h"
@@ -18,6 +22,7 @@
 #include <cstring>
 #include <deque>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace Libs::Audio {
@@ -207,6 +212,10 @@ struct AudioOut2GrainPort {
 };
 using AudioOut2Grain = std::vector<AudioOut2GrainPort>;
 
+// What KYTY_AUDIO_SPATIAL gives a context (audioout2_spatial_mode).
+enum class SpatialMode { Off, Surround71, NeuralX, Surround714 };
+constexpr uint32_t SPATIAL_CHANGES_LOGGED = 16;
+
 struct AudioOut2ContextState {
 	bool                   used                = false;
 	AudioOut2ContextHandle handle              = 0;
@@ -215,6 +224,10 @@ struct AudioOut2ContextState {
 	uint32_t               num_grains          = 512;
 	uint64_t               last_update         = 0;
 	int                    object_audio_handle = 0;
+	uint32_t               object_channels     = 2; // object mix: 2, 8 (FL FR C LFE BL BR SL SR) or 12 (+ ceiling)
+	SpatialMode            spatial             = SpatialMode::Off;
+	int                    spatial_order       = -1; // the ambisonics scene's at the last push; -1: none
+	uint32_t               spatial_changes     = 0;  // of the order, up to SPATIAL_CHANGES_LOGGED
 	uint32_t               max_ports           = 0;
 	// Channel slots precede object slots; each partition has its own creation limit.
 	std::vector<AudioOut2PortStateEntry> ports;
@@ -438,34 +451,213 @@ static bool audioout2_context_has_queueable_device(const AudioOut2ContextState& 
 	return false;
 }
 
-static void audioout2_mix_object(std::vector<float>& mix, uint32_t num_grains,
+// The ACN channel and the factor to SN3D of an object port's ambisonics channel: 64 + n is ACN
+// channel n (SN3D), 0..3 are FuMa W X Y Z (FuMa W is SN3D W / sqrt(2)). False for anything else.
+static bool audioout2_ambisonics_acn(uint32_t ambisonics, int* acn, float* scale) {
+	if (ambisonics >= 64 && ambisonics < 64 + 64) {
+		*acn   = static_cast<int>(ambisonics - 64);
+		*scale = 1.0f;
+		return true;
+	}
+	if (ambisonics < 4) {
+		static constexpr int FUMA_TO_ACN[4] = {0, 3, 1, 2};
+		*acn                                = FUMA_TO_ACN[ambisonics];
+		*scale                              = ambisonics == 0 ? 1.41421356f : 1.0f;
+		return true;
+	}
+	return false;
+}
+
+// Gains of the first-order horizontal channels (W, Y, X) on the 8-channel object mix (FL FR C LFE
+// BL BR SL SR): an in-phase decoder, g = k (W + X cos a + Y sin a) for a speaker at azimuth a
+// (counter-clockwise from the front, as ambisonics measures it), so no speaker plays a sound in
+// anti-phase. A source on the horizon gets 1.5 k^2 of power per speaker on average; k = 1 /
+// sqrt(1.5 * 7) gives it the power the stereo fold-down gave it. The LFE gets nothing; height (Z)
+// and the higher orders are not decoded.
+static const std::array<float, 8>* audioout2_ambisonics_decoder(int acn) {
+	static const std::array<std::array<float, 8>, 3> table = [] {
+		static constexpr double             AZIMUTH[8] = {30, -30, 0, 0, 135, -135, 90, -90};
+		const double                        k          = 1.0 / std::sqrt(1.5 * 7.0);
+		std::array<std::array<float, 8>, 3> t {};
+		for (int speaker = 0; speaker < 8; speaker++) {
+			if (speaker == 3) {
+				continue;
+			}
+			const double a = AZIMUTH[speaker] * M_PI / 180.0;
+			t[0][speaker]  = static_cast<float>(k);
+			t[1][speaker]  = static_cast<float>(k * std::sin(a));
+			t[2][speaker]  = static_cast<float>(k * std::cos(a));
+		}
+		return t;
+	}();
+	switch (acn) {
+		case 0: return &table[0];
+		case 1: return &table[1];
+		case 3: return &table[2];
+		default: return nullptr;
+	}
+}
+
+// KYTY_AUDIO_SPATIAL (off by default) decodes every ACN channel (64 + n) of an ambisonics scene, up
+// to the fifth order, to 7.1 speakers instead of the first-order horizontal ones: 1 gives sharper
+// directions, with sounds above spread over all speakers; neuralx also mixes the sounds above so
+// that a receiver in DTS Neural:X mode sends them to its height speakers (elsewhere they play in
+// front and back). For a host with more than two channels: the mix is 7.1, and SDL folds it for a 5.1
+// one. neuralx needs all eight: that fold puts the sides into front and back alike, which is what the
+// receiver lifts. With 1 on an output with four ceiling channels the mix has twelve (7.1.4).
+static SpatialMode audioout2_spatial_mode(uint32_t object_channels) {
+	const char*            env   = std::getenv("KYTY_AUDIO_SPATIAL");
+	const std::string_view asked = env != nullptr ? env : "";
+	if (asked.empty() || asked == "0") {
+		return SpatialMode::Off;
+	}
+	const int   host   = Libs::Audio::DetectedOutputChannels();
+	SpatialMode mode   = SpatialMode::Off;
+	const char* runs   = "the decode without it";
+	const char* reason = "";
+	if (asked != "1" && asked != "neuralx") {
+		reason = ": the value is not known (1, neuralx, 0)";
+	} else if (object_channels == 12) {
+		mode = SpatialMode::Surround714;
+		runs = "7.1.4";
+	} else if (object_channels != 8) {
+		reason = ": it needs more than two";
+	} else if (asked == "neuralx" && host >= 8) {
+		mode = SpatialMode::NeuralX;
+		runs = "7.1 for Neural:X";
+	} else {
+		mode   = SpatialMode::Surround71;
+		runs   = "7.1";
+		reason = asked == "neuralx" ? ": Neural:X needs eight" : "";
+	}
+	char line[192];
+	std::snprintf(line, sizeof(line),
+	              "[audio-api] KYTY_AUDIO_SPATIAL=%.16s: an ambisonics scene gets %s (host channels: %d%s)",
+	              env, runs, host, reason);
+	Common::Live::StatOnce(line, line);
+	return mode;
+}
+
+// The layouts' tables, each made once per process, at the first context that needs it.
+static const Ambisonics::Table& audioout2_spatial_table(SpatialMode mode, int order) {
+	using Tables           = std::array<Ambisonics::Table, Ambisonics::MAX_ORDER + 1>;
+	static const auto make = [](Ambisonics::Layout layout) {
+		Tables t {};
+		for (int o = 1; o <= Ambisonics::MAX_ORDER; o++) {
+			t[static_cast<size_t>(o)] = Ambisonics::MakeTable(layout, o);
+		}
+		return t;
+	};
+	const auto at = static_cast<size_t>(std::clamp(order, 1, Ambisonics::MAX_ORDER));
+	if (mode == SpatialMode::NeuralX) {
+		static const Tables neuralx = make(Ambisonics::Layout::NeuralX);
+		return neuralx[at];
+	}
+	if (mode == SpatialMode::Surround714) {
+		static const Tables ceiling = make(Ambisonics::Layout::Surround714);
+		return ceiling[at];
+	}
+	static const Tables surround = make(Ambisonics::Layout::Surround71);
+	return surround[at];
+}
+
+static bool audioout2_ambisonics_is_fuma(uint32_t ambisonics) {
+	return ambisonics < 4;
+}
+
+// The order of the scene a context plays: that of the highest ambisonics channel among its open
+// object ports, whether or not each has sound in this grain. Taken from the sound alone, a title
+// that leaves silent channels out would change the whole decoder from grain to grain. The grain's
+// own channels count too: a port can have got another one since. FuMa channels (0 to 3) are a scene of
+// the first order of their own. -1: no ACN scene.
+static int audioout2_ambisonics_order_locked(const AudioOut2ContextState& context,
+                                             const AudioOut2Grain&        grain) {
+	int        highest = -1;
+	const auto look    = [&highest](uint32_t ambisonics) {
+		int   acn   = 0;
+		float scale = 1.0f;
+		if (ambisonics != UINT32_MAX && !audioout2_ambisonics_is_fuma(ambisonics) &&
+		    audioout2_ambisonics_acn(ambisonics, &acn, &scale) &&
+		    acn < Ambisonics::MAX_CHANNELS) {
+			highest = std::max(highest, acn);
+		}
+	};
+	for (const auto& port: context.ports) {
+		if (port.used && audioout2_port_type_is_object(port.port_type)) {
+			look(port.ambisonics);
+		}
+	}
+	for (const auto& port: grain) {
+		look(port.ambisonics);
+	}
+	if (highest < 0) {
+		return -1;
+	}
+	int order = 0;
+	while ((order + 1) * (order + 1) <= highest) {
+		order++;
+	}
+	return order;
+}
+
+// Mixes an object port into the context's object mix. Ordinary objects are centred. A title can
+// render its scene as an ambisonics sound field, one object port per channel: on a stereo mix W and
+// Y become left/right-facing cardioids (as before); on an 8-channel mix the first-order field is
+// decoded to the speakers. That used to be W and Y only, folded to front left/right, so the scene
+// played on the front pair alone on a surround host.
+static void audioout2_mix_object(std::vector<float>& mix, uint32_t num_grains, uint32_t channels,
                                  const AudioOut2PortStateEntry& object,
-                                 const AudioOut2GrainPort&      grain) {
+                                 const AudioOut2GrainPort& grain, SpatialMode spatial,
+                                 int spatial_order) {
 	if (mix.empty()) {
-		mix.resize(static_cast<size_t>(num_grains) * 2, 0.0f);
+		mix.resize(static_cast<size_t>(num_grains) * channels, 0.0f);
 	}
 
-	// Center ordinary objects. First-order stereo ambisonics uses left/right-facing
-	// cardioids; FuMa W has a different normalization from ACN/SN3D W.
-	constexpr float half_power = 0.70710678f;
-	float           left = half_power, right = half_power;
-	switch (grain.ambisonics) {
-		case UINT32_MAX:
-		case 64: break;
-		case 0: left = right = 1.0f; break;
-		case 2:
-		case 65: right = -half_power; break;
-		default: return;
+	constexpr float       half_power = 0.70710678f;
+	std::array<float, 12> gain {};
+	int                   acn   = -1;
+	float                 scale = 1.0f;
+	if (grain.ambisonics == UINT32_MAX) {
+		gain[0] = gain[1] = half_power;
+	} else if (!audioout2_ambisonics_acn(grain.ambisonics, &acn, &scale)) {
+		return;
+	} else if (channels >= 8 && spatial != SpatialMode::Off) {
+		if (acn >= Ambisonics::MAX_CHANNELS) {
+			return;
+		}
+		const int   order = audioout2_ambisonics_is_fuma(grain.ambisonics) ? 1 : spatial_order;
+		const auto& row   = audioout2_spatial_table(spatial, order)[static_cast<size_t>(acn)];
+		for (uint32_t c = 0; c < channels; c++) {
+			gain[c] = row[c] * scale;
+		}
+	} else if (channels == 8) {
+		const auto* row = audioout2_ambisonics_decoder(acn);
+		if (row == nullptr) {
+			return;
+		}
+		for (uint32_t c = 0; c < 8; c++) {
+			gain[c] = (*row)[c] * scale;
+		}
+	} else if (acn == 0) {
+		gain[0] = gain[1] = half_power * scale;
+	} else if (acn == 1) {
+		gain[0] = half_power * scale;
+		gain[1] = -half_power * scale;
+	} else {
+		return;
 	}
-	left *= grain.gains[0];
-	right *= grain.gains[0];
+	for (auto& g: gain) {
+		g *= grain.gains[0];
+	}
+
 	for (uint32_t frame = 0; frame < num_grains; frame++) {
 		const float sample =
 		    object.audio_format == AudioInternal::Format::FloatMono
 		        ? reinterpret_cast<const float*>(grain.pcm.data())[frame]
 		        : reinterpret_cast<const int16_t*>(grain.pcm.data())[frame] / 32768.0f;
-		mix[frame * 2] += sample * left;
-		mix[frame * 2 + 1] += sample * right;
+		for (uint32_t c = 0; c < channels; c++) {
+			mix[static_cast<size_t>(frame) * channels + c] += sample * gain[c];
+		}
 	}
 }
 
@@ -509,6 +701,20 @@ static void audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2S
 	out.object_mix.clear();
 	std::vector<AudioInternal::OutputParam> params;
 	params.reserve(AudioInternal::OUT_PORTS_MAX);
+	const int spatial_order =
+	    context->spatial != SpatialMode::Off ? audioout2_ambisonics_order_locked(*context, grain) : -1;
+	if (spatial_order != context->spatial_order) {
+		if (context->spatial_changes < SPATIAL_CHANGES_LOGGED) {
+			context->spatial_changes++;
+			char line[128];
+			std::snprintf(line, sizeof(line),
+			              "[audio-api] context %" PRIu64 ": ambisonics scene of order %d (before: %d; -1: none)%s",
+			              static_cast<uint64_t>(ctx), spatial_order, context->spatial_order,
+			              context->spatial_changes == SPATIAL_CHANGES_LOGGED ? "; no more changes are logged" : "");
+			Common::Live::Stat(line);
+		}
+		context->spatial_order = spatial_order;
+	}
 	for (auto& port: grain) {
 		if (port.slot >= context->ports.size()) {
 			continue;
@@ -518,7 +724,8 @@ static void audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2S
 			continue;
 		}
 		if (audioout2_port_type_is_object(state.port_type)) {
-			audioout2_mix_object(out.object_mix, context->num_grains, state, port);
+			audioout2_mix_object(out.object_mix, context->num_grains, context->object_channels,
+			                     state, port, context->spatial, spatial_order);
 		} else if (state.audio_handle > 0 && params.size() < AudioInternal::OUT_PORTS_MAX) {
 			const auto i = params.size();
 			out.pcm[i].swap(port.pcm);
@@ -595,13 +802,30 @@ int KYTY_SYSV_ABI AudioOut2ContextCreate(const AudioOut2ContextParam* params, vo
 	}
 
 	const auto num_grains = params->num_grains == 0 ? 512u : params->num_grains;
-	const int  object_audio_handle =
+	// A surround host gets an 8-channel object mix, so an ambisonics scene can be decoded to its
+	// speakers.
+	const bool     surround        = Libs::Audio::DetectedOutputChannels() > 2;
+	const char*    asked           = std::getenv("KYTY_AUDIO_SPATIAL");
+	const bool     ceiling         = surround && params->max_object_ports != 0 && asked != nullptr &&
+	                     std::string_view(asked) == "1" && AudioInternal::HeightsAvailable();
+	const uint32_t object_channels = ceiling ? 12u : (surround ? 8u : 2u);
+	const int      object_audio_handle =
 	    params->max_object_ports == 0
 	        ? 0
 	        : AudioInternal::AudioOutOpen(AUDIO_OUT_PORT_TYPE_MAIN, num_grains, 48000,
-	                                      AudioInternal::Format::FloatStereo);
+	                                      ceiling ? AudioInternal::Format::Float12ChStd
+	                                      : object_channels == 8
+	                                          ? AudioInternal::Format::Float8ChStd
+	                                          : AudioInternal::Format::FloatStereo);
 	if (params->max_object_ports != 0 && object_audio_handle == 0) {
 		return AUDIO_OUT2_ERROR_OUT_OF_RESOURCE;
+	}
+
+	const SpatialMode spatial =
+	    object_audio_handle != 0 ? audioout2_spatial_mode(object_channels) : SpatialMode::Off;
+	if (spatial != SpatialMode::Off) {
+		// Made here (tens of milliseconds, once per process), so that no push does it.
+		(void)audioout2_spatial_table(spatial, 1);
 	}
 
 	g_audioout2_state_mutex.Lock();
@@ -621,6 +845,8 @@ int KYTY_SYSV_ABI AudioOut2ContextCreate(const AudioOut2ContextParam* params, vo
 	state->num_grains          = num_grains;
 	state->last_update         = audioout2_clock();
 	state->object_audio_handle = object_audio_handle;
+	state->object_channels     = object_channels;
+	state->spatial             = spatial;
 	state->max_ports           = params->max_ports;
 	state->ports.resize(params->max_ports + params->max_object_ports);
 	g_audioout2_state_mutex.Unlock();
@@ -676,6 +902,15 @@ int KYTY_SYSV_ABI AudioOut2ContextSetAttributes(AudioOut2ContextHandle    ctx,
 	return OK;
 }
 
+static bool audioout2_push_wait_slot();
+// How many grains a context's queue holds: with KYTY_AUDIO2_PUSH_WAIT_SLOT=1 one more than its depth, as on a console, else the depth.
+static uint32_t audioout2_capacity(const AudioOut2ContextState& state) {
+	return state.queue_depth + (audioout2_push_wait_slot() ? 1u : 0u);
+}
+static uint32_t audioout2_level(const AudioOut2ContextState& state) {
+	return state.queued + static_cast<uint32_t>(state.advanced.size());
+}
+
 int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 	// A title that never pushes must not grow the queue without end.
 	constexpr size_t ADVANCED_MAX = 64;
@@ -683,6 +918,12 @@ int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 	g_audioout2_state_mutex.Lock();
 	if (auto* state = audioout2_find_context_locked(ctx); state != nullptr) {
 		audioout2_update_context_locked(state);
+		// A console takes no further grain into a full queue and says so.
+		if (audioout2_push_wait_slot() && audioout2_level(*state) >= audioout2_capacity(*state)) {
+			g_audioout2_state_mutex.Unlock();
+			Counts::Add(Counts::g_advance_full);
+			return AUDIO_OUT2_ERROR_NOT_READY;
+		}
 		if (state->advanced.size() >= ADVANCED_MAX) {
 			state->advanced.pop_front();
 		}
@@ -696,8 +937,10 @@ int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 	return OK;
 }
 
-// KYTY_AUDIO2_PUSH_WAIT_SLOT=1: a synchronous push returns only once a queue entry is free
-// (upstream 75026cbe). Unset, a push behaves as before. Read once.
+// KYTY_AUDIO2_PUSH_WAIT_SLOT=1: the queue as a console was measured to keep it. It holds one grain more than its depth; a synchronous push returns only once an
+// entry is free (upstream 75026cbe); at a full queue an advance is refused with NOT_READY, and an asynchronous push answers OK. (PS5 11.60, xXPBSXx, AnyPS5 PR
+// 33133, depths 1, 2, 3 and 5; PS5 12.40, obSCEne; both not from inside a title.) One part without the other would leave a grain less in the queue after a push
+// than a console has. Unset, the queue holds its depth and a push behaves as before. Read once.
 static bool audioout2_push_wait_slot() {
 	static const bool enabled = [] {
 		const char* v = std::getenv("KYTY_AUDIO2_PUSH_WAIT_SLOT");
@@ -714,14 +957,17 @@ static int audioout2_context_push_wait_slot(AudioOut2ContextHandle ctx, uint32_t
 		return AUDIO_OUT2_ERROR_INVALID_PARAM;
 	}
 	audioout2_update_context_locked(state);
-	if (blocking == 0 && state->queued >= state->queue_depth) {
+	const auto capacity = audioout2_capacity(*state);
+	// Only pushes without an advance come here: an advanced grain has its entry already. A console answers OK and its level stays (a push without an advance
+	// adds nothing to it there at all; here it plays what the ports hold, and counts).
+	if (blocking == 0 && state->queued >= capacity) {
 		g_audioout2_state_mutex.Unlock();
-		return AUDIO_OUT2_ERROR_NOT_READY;
+		return OK;
 	}
 	// A synchronous push returns with a free queue entry. The SDL queue paces one carrying PCM to
 	// a real device, so the model counts it only if an entry stays free.
 	const bool device_paced = blocking != 0 && audioout2_context_has_queueable_device(*state);
-	if (state->queued < state->queue_depth - (device_paced ? 1u : 0u)) {
+	if (state->queued < capacity - (device_paced ? 1u : 0u)) {
 		state->queued++;
 	}
 	auto&      submission   = audioout2_submission(*state);
@@ -735,7 +981,7 @@ static int audioout2_context_push_wait_slot(AudioOut2ContextHandle ctx, uint32_t
 		g_audioout2_state_mutex.Lock();
 		state = audioout2_find_context_locked(ctx);
 		audioout2_update_context_locked(state);
-		const bool full = state != nullptr && state->queued >= state->queue_depth;
+		const bool full = state != nullptr && state->queued >= capacity;
 		g_audioout2_state_mutex.Unlock();
 		if (!full) {
 			break;
@@ -774,6 +1020,9 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 				audioout2_queue_context_audio(ctx, submission, blocking != 0);
 				return OK;
 			}
+		} else { // (destroyed, by another thread while this one waited too, or never made: no entry of it will ever be free)
+			g_audioout2_state_mutex.Unlock();
+			return AUDIO_OUT2_ERROR_INVALID_PARAM;
 		}
 		g_audioout2_state_mutex.Unlock();
 
@@ -797,14 +1046,19 @@ int KYTY_SYSV_ABI AudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint
 	}
 	audioout2_update_context_locked(state);
 	// Grains Advance latched and Push has not played yet are in the queue too.
-	const auto level = state->queued + static_cast<uint32_t>(state->advanced.size());
+	const auto level    = audioout2_level(*state);
+	const auto capacity = audioout2_capacity(*state);
+	Counts::Add(Counts::g_level_asks);
+	if (level == 0) {
+		Counts::Add(Counts::g_level_empty);
+	}
 	if (queue_level != nullptr) {
 		*queue_level = level;
 	}
 	if (available_queues != nullptr) {
-		*available_queues = (level < state->queue_depth ? state->queue_depth - level : 0);
+		*available_queues = (level < capacity ? capacity - level : 0);
 	}
-	return level < state->queue_depth ? OK : AUDIO_OUT2_ERROR_NOT_READY;
+	return level < capacity ? OK : AUDIO_OUT2_ERROR_NOT_READY;
 }
 
 // PPSA28180 calls this with rsp off the 16-byte alignment; the host device open needs it.
@@ -966,10 +1220,19 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 			}
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_GAIN: {
 				const auto channels = audioout2_data_format_channels(state->data_format);
+				// One gain a channel, in the port's order. A title may hand over more than the port has channels (8 for a stereo
+				// port, read in a title's code by Project Ariel): the first ones count, refusing them took the samples along.
+				const bool longer = attribute.value_size > channels * sizeof(float) && attribute.value_size % sizeof(float) == 0;
 				if (attribute.value_size != channels * sizeof(float)) {
+					char line[128];
+					std::snprintf(line, sizeof(line), "[audio-api] %zu bytes of gains for a port of %u channels: %s",
+					              static_cast<size_t>(attribute.value_size), channels, longer ? "the first ones taken" : "refused");
+					Common::Live::StatOnce("audio2-gain-size", line);
+				}
+				if (attribute.value_size != channels * sizeof(float) && !longer) {
 					return AUDIO_OUT2_ERROR_INVALID_PARAM;
 				}
-				std::memcpy(gains.data(), attribute.value, attribute.value_size);
+				std::memcpy(gains.data(), attribute.value, channels * sizeof(float));
 				for (uint32_t ch = 0; ch < channels; ch++) {
 					if (!std::isfinite(gains[ch]) || gains[ch] < 0.0f) {
 						return AUDIO_OUT2_ERROR_INVALID_PARAM;
@@ -986,6 +1249,12 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 				if (ambisonics != UINT32_MAX && ambisonics > 15 &&
 				    (ambisonics < 64 || ambisonics > 99)) {
 					return AUDIO_OUT2_ERROR_INVALID_PARAM;
+				}
+				if (ambisonics >= 4 && ambisonics <= 15 && ambisonics != state->ambisonics) {
+					char line[96];
+					std::snprintf(line, sizeof(line),
+					              "[audio-api] ambisonics channel %" PRIu32 " (FuMa) is not decoded: silent", ambisonics);
+					Common::Live::StatOnce(line, line);
 				}
 				break;
 		}
@@ -1006,6 +1275,8 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 }
 int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortState* state) {
 	PRINT_NAME();
+	static std::atomic<uint64_t> asks {0};
+	Common::Live::CountAsk(asks, "audio port state (sceAudioOut2PortGetState)");
 
 	EXIT_NOT_IMPLEMENTED(state == nullptr);
 
@@ -1046,11 +1317,19 @@ int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortS
 		}
 	}
 	g_audioout2_state_mutex.Unlock();
+	// The headphones switch (libs/audioHeadphones.h): a main-output port answers 0x40, and counts the changes made
+	// while running as reroutes.
+	if (state->output == 1) {
+		state->reroute_counter = Libs::Audio::Headphones::Changes();
+		if (Libs::Audio::Headphones::Told()) {
+			state->output = 0x40;
+		}
+	}
 
 	// What the title is told, once per port type (live.log).
 	{
-		char key[40], line[128];
-		std::snprintf(key, sizeof(key), "port2state:%d", port_type);
+		char key[48], line[128];
+		std::snprintf(key, sizeof(key), "port2state:%d:%x", port_type, static_cast<unsigned>(state->output));
 		std::snprintf(line, sizeof(line), "[audio-api] AudioOut2 port state of type 0x%x: output 0x%x, %u channels", port_type,
 		              static_cast<unsigned>(state->output), static_cast<unsigned>(state->num_channels));
 		Common::Live::StatOnce(key, line);
@@ -1228,22 +1507,37 @@ int KYTY_SYSV_ABI AudioOut2GetSpeakerArrayAmbisonicsCoefficients(AudioOut2Speake
 
 int KYTY_SYSV_ABI AudioOut2GetSpeakerInfo(AudioOut2SpeakerInfo* info, uint32_t flags) {
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
+	static std::atomic<uint64_t> asks {0};
+	Common::Live::CountAsk(asks, "speaker set-up (sceAudioOut2GetSpeakerInfo)");
+	// The call is not logged per call (titles poll it); that a title asks at all, once (live.log).
+	Common::Live::StatOnce("audio2-speakerinfo", "[audio-api] AudioOut2GetSpeakerInfo asked: type 0, flags 0, speakers of the output device");
 	std::memset(info, 0, sizeof(AudioOut2SpeakerInfo));
 	info->type  = 0;
 	info->flags = 0;
 
-	// Speakers in the order FL FR C LFE BL BR SL SR; the ports still take 8 channels, 5.1 is sent in them.
+	// The slots are the ports' channels: L R C LFE, then the sides, then the backs (audio.cpp's SDL_8CH_MAP turns them for the host); the
+	// ports still take 8 channels, 5.1 is sent in them. Degrees, left is positive, -360 is no direction. The titles' own code says so:
+	// PPSA21564 has these very tables for 5.1 and 7.1 and tests for -360, PPSA38500 writes 90 and -90 into the first two slots for
+	// headphones, PPSA26344 turns a positive angle anti-clockwise. That the LFE has none, and the +-30, are also what a PS5 was seen to
+	// give (AnyPS5's note, read in Project Ariel's).
 	const int host     = DetectedOutputChannels();
 	const int speakers = host >= 8 ? 8 : (host >= 6 ? 6 : 2);
-	if (speakers > 2) {
-		info->available_bits = (1u << speakers) - 1;
+	info->available_bits = (1u << speakers) - 1;
+	// KYTY_SPEAKER_ANGLES=0: as before 2026-12-25, left negative, the backs before the sides, 0 for no speaker.
+	static const bool console = [] {
+		const char* v = std::getenv("KYTY_SPEAKER_ANGLES");
+		return v == nullptr || std::atoi(v) != 0;
+	}();
+	if (console) {
+		constexpr AudioOut2SpeakerAngle NONE {-360, -360};
+		static constexpr AudioOut2SpeakerAngle FIVE_ONE[6]  = {{30, 0}, {-30, 0}, {0, 0}, NONE, {110, 0}, {-110, 0}};
+		static constexpr AudioOut2SpeakerAngle SEVEN_ONE[8] = {{30, 0}, {-30, 0}, {0, 0}, NONE, {90, 0}, {-90, 0}, {135, 0}, {-135, 0}};
+		std::fill(std::begin(info->speaker_angle), std::end(info->speaker_angle), NONE);
+		std::copy_n(speakers == 6 ? FIVE_ONE : SEVEN_ONE, speakers, info->speaker_angle);
+	} else {
 		static constexpr AudioOut2SpeakerAngle ANGLES[8] = {{-30, 0}, {30, 0},   {0, 0},    {0, 0},
 		                                                    {-135, 0}, {135, 0}, {-90, 0}, {90, 0}};
-		std::copy(ANGLES, ANGLES + speakers, info->speaker_angle);
-	} else {
-		info->available_bits   = 0x03;
-		info->speaker_angle[0] = {-30, 0};
-		info->speaker_angle[1] = {30, 0};
+		std::copy_n(ANGLES, speakers, info->speaker_angle);
 	}
 
 	return OK;

@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Turns the Decky plugins off while a game runs, and back on after it.
+"""Stops Decky while a game runs, and starts it again after it.
 
 Usage: kytyps5-decky.py disable | enable | list
 
-Decky Loader keeps every plugin's backend running, with Steam or without it, and a big PS5 game needs
-that memory. This asks Decky itself to disable each plugin, the same call as its plugin menu makes, so a
-plugin stops the way it does there (no process is killed, Decky is not restarted). Enable undoes exactly
-what disable did: a plugin that was already off stays off.
+Decky Loader and every plugin's backend keep running, with Steam or without it, and a big PS5 game needs
+that memory. Without Steam nothing shows them, so disable stops Decky's service, and enable starts it again. That
+takes the right to do it: systemctl as the user, else sudo -n (never asks for a password).
 
-What it turned off is kept in ~/.local/share/KytyPS5-Native/plugins-disabled.json until it is turned back
-on, so a game that ended badly (a crash, a power cut) is followed by an enable at the next launch.
+Where that is refused, a plugin is to stay on (below) or the KytyPS5-Native plugin is installing something, the
+service stays, and disable asks Decky to turn off each plugin but KytyPS5-Native, the same call as its plugin menu
+makes. Enable undoes exactly what disable did: a plugin that was already off stays off.
+
+What was done is kept in ~/.local/share/KytyPS5-Native (decky-loader-stopped, plugins-disabled.json) until it is
+undone, so a game that ended badly (a crash, a power cut) is followed by an enable after the next one.
 
 ~/.config/KytyPS5-Native/keep-plugins lists plugin names to leave on, one a line (a line starting with #
 is a comment); a line with * leaves every plugin on, which turns this off. The plugin's Plugins tab writes
-it. KytyPS5-Native is always left on.
+it. With KytyPS5-Native in it Decky's service stays on.
 
 It never fails a launch: any error is printed and the exit status stays 0.
 
 Usage: kytyps5-decky.py install [<plugin folder>] | install --pending | restore | status [<plugin folder>]
+       | auto [<plugin folder>]
 
 Installs the Kyty Decky plugin Kyty ships (decky/KytyPS5-Native next to this script, made by
 kytyps5-decky-bundle.sh), or another unpacked plugin folder, through Decky's own installer: Decky (root) stops the
@@ -30,6 +34,10 @@ install --pending does what the menu's "After the game" left in ~/.local/share/K
 ("install" or "restore"); kytyps5-run.sh runs it when the game has ended, before Steam starts again.
 The last result is one line in ~/.local/share/KytyPS5-Native/decky-install.result ("running <what>", "ok <text>",
 "error <text>"), read by the menu. Install, restore and status exit 1 on an error.
+auto (run by a distribution package after it installs or updates Kyty) installs the shipped plugin when Decky Loader
+is installed and the plugin is not, or when the installed one is an older build of Kyty's own (its kyty-bundle.json
+time is earlier). A newer build, or one without a build time or changed by hand, is left alone, as is everything
+while a game runs; the Home menu (Settings > System) installs the shipped one then.
 """
 import asyncio
 import base64
@@ -39,6 +47,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -50,6 +59,10 @@ SHARE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.l
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "KytyPS5-Native")
 STATE = os.path.join(SHARE, "plugins-disabled.json")
 KEEP = os.path.join(CONFIG, "keep-plugins")
+UNIT = "plugin_loader.service"
+STOPPED = os.path.join(SHARE, "decky-loader-stopped")  # there while UNIT is down because of us
+CGROUPS = "/sys/fs/cgroup"
+BUSY = os.path.join(SHARE, "plugin-busy.lock")  # the plugin (main.py, _busy) holds it while it installs something
 # One of these at a time (Decky takes one websocket client: a second one would cut the first off).
 LOCK = os.path.join(SHARE, "decky.lock")
 
@@ -75,8 +88,117 @@ def say(text):
     print(f"decky: {text}", flush=True)
 
 
+def loader_state():
+    """UNIT's state: "on", "down", or "" when systemd does not know it (Decky was set up some other way)."""
+    try:
+        out = subprocess.run(["systemctl", "show", UNIT, "-p", "LoadState", "-p", "ActiveState"],
+                             capture_output=True, text=True, timeout=10).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if "LoadState=loaded" not in out:
+        return ""
+    return "down" if "ActiveState=inactive" in out or "ActiveState=failed" in out else "on"
+
+
+def loader_do(verb, *options):
+    """systemctl start, stop or kill of UNIT, as the user or through sudo -n; what went wrong, "" for nothing."""
+    error = ""
+    for prefix in ([], ["sudo", "-n"]):
+        try:
+            r = subprocess.run([*prefix, "systemctl", "--no-ask-password", verb, *options, UNIT],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            error = str(e)
+            continue
+        if r.returncode == 0:
+            return ""
+        error = (r.stderr.strip().splitlines() or [f"exit status {r.returncode}"])[0]
+    return error
+
+
+def plugin_busy():
+    try:
+        with open(BUSY) as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def loader_left():
+    """The processes of UNIT that are still there: {pid: "name (MiB)"}, memory in swap counted too."""
+    try:
+        group = subprocess.run(["systemctl", "show", UNIT, "-p", "ControlGroup", "--value"],
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+        with open(f"{CGROUPS}{group or '/system.slice/' + UNIT}/cgroup.procs") as f:
+            pids = f.read().split()
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    left = {}
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                status = dict(line.split(":", 1) for line in f if ":" in line)
+        except OSError:
+            continue  # gone meanwhile
+        kib = sum(int(status.get(k, "0").split()[0]) for k in ("VmRSS", "VmSwap"))
+        left[pid] = f"{status['Name'].strip()} ({kib // 1024} MiB)"
+    return left
+
+
+def end_left():
+    """Decky's unit has KillMode=process: a stop ends the loader alone. A plugin's process that does not end by itself
+    stays without it, reached by nothing, and keeps its memory (SteamGridDB grew to 17 GB that way): it is ended here."""
+    left = loader_left()
+    if not left:
+        return
+    say("still there after the stop, ended: " + ", ".join(left.values()))
+    for signal, wait in (("SIGTERM", 2.0), ("SIGKILL", 1.0)):
+        error = loader_do("kill", "--kill-whom=all", f"--signal={signal}")
+        end = time.monotonic() + wait
+        while loader_left() and time.monotonic() < end:
+            time.sleep(0.1)
+        left = loader_left()
+        if not left:
+            return
+    say("could not be ended: " + ", ".join(left.values()) + (f" ({error})" if error else ""))
+
+
+def stop_loader():
+    """Whether Decky's service is down now. One that was down before is not ours to start again."""
+    state = loader_state()
+    if state != "on":
+        return state == "down"
+    if plugin_busy():
+        say("the KytyPS5-Native plugin is installing something: the loader stays on")
+        return False
+    with open(STOPPED, "w"):  # before the stop: one half done is still undone after the game
+        pass
+    error = loader_do("stop")
+    if loader_state() != "down":
+        os.remove(STOPPED)
+        say(f"the loader stays on ({error})")
+        return False
+    say("loader stopped")
+    end_left()
+    return True
+
+
+def start_loader():
+    if not os.path.exists(STOPPED):
+        return
+    error = loader_do("start") if loader_state() == "down" else ""
+    if loader_state() == "down":
+        say(f"the loader did not start ({error})")  # STOPPED stays: tried again next time
+        return
+    os.remove(STOPPED)
+    say("loader started")
+
+
 def read_keep():
-    keep = set(ALWAYS_KEEP)
+    keep = set()
     try:
         with open(KEEP) as f:
             for line in f:
@@ -212,7 +334,9 @@ class Decky:
             try:
                 token = (await http_get(host, port, "/auth/token")).strip()
                 self.ws = await WebSocket.connect(host, port, "/ws?" + urllib.parse.urlencode({"auth": token}))
-                self.next_id = 0
+                # Decky keeps the answer to an id until it hears it was received, over connections too: ids that
+                # were not used before, so that a connection lost half way does not answer for the next one.
+                self.next_id = time.time_ns() // 1000
                 self.events = []
                 return self
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as e:
@@ -224,27 +348,55 @@ class Decky:
         await self.ws.close()
 
     async def call(self, route, *args, timeout=30):
-        self.next_id += 1
-        call_id = self.next_id
-        await self.ws.send_json({"type": CALL, "id": call_id, "route": route, "args": list(args)})
+        result = (await self.call_each(route, [args], timeout))[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-        async def answer():
-            while True:
+    async def call_each(self, route, calls, timeout=30, done=None):
+        """One call of route per argument list, all at once: Decky runs each in a task of its own.
+
+        Returns the results in the order of calls, an exception where a call failed. done(index, result) is
+        called as each one ends.
+        """
+        waiting = {}
+        results = [None] * len(calls)
+
+        def finish(index, result):
+            results[index] = result
+            if done is not None:
+                done(index, result)
+
+        for index, args in enumerate(calls):
+            self.next_id += 1
+            waiting[self.next_id] = index
+            await self.ws.send_json({"type": CALL, "id": self.next_id, "route": route, "args": list(args)})
+
+        async def answers():
+            while waiting:
                 data = await self.ws.receive_json()
-                # Events Decky emits on its own (plugin loaded, disabled...) are not the answer; they are kept for
+                # Events Decky emits on its own (plugin loaded, disabled...) are not an answer; they are kept for
                 # wait_event (a few per call, read only by install).
                 if isinstance(data, dict) and data.get("type") == EVENT:
                     self.events.append(data)
                     del self.events[:-64]
                     continue
-                if not isinstance(data, dict) or data.get("id") != call_id or data.get("type") not in (REPLY, DISCARD, ERROR):
+                if not isinstance(data, dict) or data.get("id") not in waiting or \
+                        data.get("type") not in (REPLY, DISCARD, ERROR):
                     continue
+                index = waiting.pop(data["id"])
                 if data["type"] == ERROR:
-                    raise RuntimeError(data.get("error", {}).get("message") or data.get("error"))
-                await self.ws.send_json({"type": RECEIVED, "id": call_id})
-                return data.get("result")
+                    finish(index, RuntimeError((data.get("error") or {}).get("message") or data.get("error")))
+                else:
+                    finish(index, data.get("result"))
+                await self.ws.send_json({"type": RECEIVED, "id": data["id"]})
 
-        return await asyncio.wait_for(answer(), timeout)
+        try:
+            await asyncio.wait_for(answers(), timeout)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as e:
+            for index in waiting.values():
+                finish(index, ConnectionError(str(e) or "Decky did not answer in time"))
+        return results
 
     async def wait_event(self, name, match, timeout):
         """The arguments of the first event called name for which match(args) is true, seen during a call or after."""
@@ -285,25 +437,28 @@ async def disable():
     if "*" in keep:
         say("keep-plugins has *: every plugin stays on")
         return
+    if not keep and stop_loader():
+        return
+    keep |= ALWAYS_KEEP
     # What a game that ended badly left off is turned back on first, so the snapshot below is the user's.
     await enable()
     async with Decky() as decky:
         plugins = await list_plugins(decky)
         off = await off_now(decky, plugins)
+        names = [p["name"] for p in plugins if p["name"] not in off and p["name"] not in keep]
+        if not names:
+            return
+        # Written before the calls: a stop half done is still turned back on after the game.
         state = read_state()
-        for p in plugins:
-            name = p["name"]
-            if name in off or name in keep:
-                continue
-            # Written before the call: a stop half done is still turned back on after the game.
-            if name not in state:
-                state.append(name)
-                write_state(state)
-            try:
-                await decky.call("utilities/disable_plugin", name)
-                say(f"{name}: off")
-            except Exception as e:  # noqa: BLE001 - one plugin must not stop the others
-                say(f"{name}: could not turn off ({e})")
+        write_state(state + [n for n in names if n not in state])
+
+        def done(index, result):
+            failed = isinstance(result, Exception)
+            say(f"{names[index]}: " + (f"could not turn off ({result})" if failed else "off"))
+
+        # All at once: Decky gives a plugin that does not stop when asked 5 s before it kills it, and one by
+        # one those add up to half a minute of black screen before the game.
+        await decky.call_each("utilities/disable_plugin", [(n,) for n in names], done=done)
 
 
 async def sync_flags(decky):
@@ -322,7 +477,10 @@ async def sync_flags(decky):
 
 
 async def enable():
+    start_loader()
     state = read_state()
+    if loader_state() == "down":
+        return  # (what plugins-disabled.json holds waits for a Decky that runs)
     async with Decky() as decky:
         for name in list(state):
             try:
@@ -337,6 +495,9 @@ async def enable():
 
 
 async def show():
+    if loader_state() == "down":
+        say("the loader is down" + (" (stopped by us)" if os.path.exists(STOPPED) else ""))
+        return
     async with Decky() as decky:
         plugins = await list_plugins(decky)
         off = await off_now(decky, plugins)
@@ -475,6 +636,7 @@ async def install_folder(folder, what):
         raise RuntimeError(f"no {PLUGIN_NAME} plugin in {folder}")
     if not os.path.exists(os.path.join(HOMEBREW, "services", "PluginLoader")):
         raise RuntimeError(f"Decky Loader is not installed ({HOMEBREW})")
+    start_loader()  # (from the Home menu of a running game: it stays on for the rest of that game)
     release = build_info(folder)[0] or "local"
     old = installed_folder()
     z = os.path.join(SHARE, "decky-install.zip")
@@ -529,6 +691,47 @@ async def install(folder=None):
     except Exception as e:  # noqa: BLE001 - reported to the menu
         result(f"error {e}")
         return 1
+
+
+def game_running():
+    """A Kyty game of this user runs: auto leaves the plugin alone then (an install restarts Decky)."""
+    try:
+        return subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "kyty_emulator"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+async def auto(folder=None):
+    folder = os.path.abspath(folder or BUNDLE)
+    if plugin_name(folder) != PLUGIN_NAME:
+        say(f"auto: no shipped plugin in {folder}")
+        return 0
+    if not os.path.exists(os.path.join(HOMEBREW, "services", "PluginLoader")):
+        say("auto: Decky Loader is not installed, nothing to do")
+        return 0
+    br, bt = build_info(folder)
+    old = installed_folder()
+    if old:
+        if same_files(folder, old):
+            say(f"auto: the plugin is up to date ({br or 'unknown'})")
+            return 0
+        ir, it = build_info(old)
+        if not it or not bt or it >= bt:
+            say(f"auto: the installed plugin ({ir or 'unknown'}) is newer or changed by hand, left alone "
+                "(Kyty's Home menu, Settings > System, installs the shipped one)")
+            return 0
+    if game_running():
+        say("auto: a game is running, the plugin is left alone (Kyty's Home menu, Settings > System, installs it)")
+        return 0
+    say(f"auto: {'updating' if old else 'installing'} the Decky plugin ({br or 'unknown'})")
+    r = await install(folder)
+    try:
+        with open(RESULT) as f:
+            say("auto: " + f.read().strip())
+    except OSError:
+        pass
+    return r
 
 
 async def restore():
@@ -586,7 +789,7 @@ def main():
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     arg = sys.argv[2] if len(sys.argv) > 2 else None
     plugin = {"install": (lambda: pending()) if arg == "--pending" else (lambda: install(arg)),
-              "restore": restore, "status": lambda: status(arg)}.get(command)
+              "restore": restore, "status": lambda: status(arg), "auto": lambda: auto(arg)}.get(command)
     work = plugin or {"disable": disable, "enable": enable, "list": show}.get(command)
     if work is None:
         print(__doc__)
@@ -600,7 +803,7 @@ def main():
         except Exception as e:  # noqa: BLE001 - never fail a launch
             say(f"{command}: {e}")
             if plugin:
-                if command != "status":
+                if command not in ("status", "auto"):
                     result(f"error {e}")
                 return 1
             return 0

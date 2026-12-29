@@ -3,45 +3,65 @@
 // (env/<title id>); a value for every game to env-default. When a game has none, what it starts with
 // is its title defaults' value, else the one for every game, else Kyty's own: the first entry of each
 // list says which.
+//
+// A game's page names no other game (gaps.md G43): rows and values that act only on some titles carry a title gate
+// (main.py FLAG_TITLES, in "supports") and show only on those titles' pages; the page for every game shows them with
+// "Applies to: <titles>" in the description. The value that is the game's title default says so.
 import { ButtonItem, DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field, Tabs, useParams } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { Flags, getFlags, getGame, hlxSkipClear, setFlag, toast } from "./api";
-import { FLAG_TABS, Flag, Opt } from "./flagcatalog";
+import { FLAG_TABS, Flag, Opt, SCREEN_NEEDS } from "./flagcatalog";
+import catalog from "./imageOptions.json"; // (its "titles": the names of the titles a gate lists)
 import { Screen, Scroll } from "./page";
 
 const labelOf = (flag: Flag, value: string) => flag.opts.find(([v]) => v === value)?.[1] ?? value;
+const supported = (flags: Flags, needs?: string) => !needs || flags.supports?.[needs] === true;
+// The page for every game: the titles a gate acts on, by name ("" for no gate).
+const titlesOf = (flags: Flags, needs?: string): string => {
+  const ids = (needs && flags.flag_titles?.[needs]) || [];
+  const names = ids.map((id) => catalog.titles.find((t) => t.title === id)?.name || id);
+  return names.filter((n, i) => names.indexOf(n) === i).join(", ");
+};
+function appliesTo(flag: Flag, flags: Flags): string {
+  const row = titlesOf(flags, flag.needs);
+  if (row) return ` Applies to: ${row}.`;
+  const values = flag.opts.filter(([, , needs]) => titlesOf(flags, needs)).map(([, label, needs]) => `${label}: ${titlesOf(flags, needs)}`);
+  return values.length ? ` Applies to: ${values.join("; ")}.` : "";
+}
 
 function inherited(flag: Flag, flags: Flags, game: boolean): string {
   const td = flags.title_defaults?.[flag.name];
-  if (game && td !== undefined) return `Title default: ${labelOf(flag, td)}`;
+  if (game && td !== undefined) return `This game's default: ${labelOf(flag, td)}`;
   const all = flags.global[flag.name];
   if (game && all !== undefined) return `Every game: ${labelOf(flag, all)}`;
   return `Default: ${flag.def}`;
 }
 
+// Whether the switch this one goes with is on: what the game starts with, in the order inherited() gives.
+function withOn(flag: Flag, flags: Flags, game: boolean): boolean {
+  if (!flag.with) return true;
+  const all = flags.global[flag.with];
+  return (game ? flags.game?.[flag.with] ?? flags.title_defaults?.[flag.with] ?? all : all) === "1";
+}
+
 // HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt, one for every game): shown in the Upscaler tab while there is one,
 // with a wrapper that knows it. Clearing moves the file aside; the plugin refuses it while a game runs.
 function HlxSkipRows(props: { skip: NonNullable<Flags["hlx_skip"]>; reload: () => void }) {
-  const { skip } = props;
-  const list = (t: number[]) => t.join(", ");
   const clear = async () => {
     const r = await hlxSkipClear();
-    toast(r.log || (r.ok ? "Skip list cleared" : "failed"));
+    toast(r.ok ? "The next game start tries it again" : r.log || "failed");
     props.reload();
   };
   return (
     <DialogControlsSection>
-      <DialogControlsSectionHeader>HLX FSR 4 skip list</DialogControlsSectionHeader>
+      <DialogControlsSectionHeader>HLX FSR 4</DialogControlsSectionHeader>
+      {/* (tier 0 is the fast shader set; the tiers themselves are in the game's log) */}
       <Field
-        label={skip.tiers.length ? `Shader sets left out: tier ${list(skip.tiers)}` : "Skip list without tier lines"}
-        description={
-          "HLX FSR 4 leaves a shader set out once a game ended while it was being built, and runs a slower one (GTA VI: tier 1 " +
-          "takes 10.4 ms a frame, tier 0 5.0). For every game" +
-          (skip.stale.length ? `. Tier ${list(skip.stale)} written under another vkd3d-proton than the one in use` : "")
-        }
+        label={`HLX FSR 4 ${props.skip.tiers.includes(0) ? "leaves" : "may leave"} out its fast version`}
+        description="A game ended while that version was being prepared, so a slower one runs. For every game"
       />
-      <ButtonItem layout="below" description="HelixSR tries every shader set again at the next start (the file is kept as a backup). Not while a game runs" onClick={clear}>
-        Clear skip list
+      <ButtonItem layout="below" description="At the next game start" onClick={clear}>
+        Try the fast version again
       </ButtonItem>
     </DialogControlsSection>
   );
@@ -51,15 +71,22 @@ function Row(props: { flag: Flag; flags: Flags; titleId: string; disabled: boole
   const { flag, flags, titleId } = props;
   const game = !!titleId;
   const value = (game ? flags.game?.[flag.name] : flags.global[flag.name]) ?? "";
-  // A value set by hand in the file that is not offered here still shows.
-  const opts: Opt[] = value && !flag.opts.some(([v]) => v === value) ? [...flag.opts, [value, `${value} (set by hand)`]] : flag.opts;
+  // The values offered here (a title gate's only on its titles); one set by hand in the file that is not offered here
+  // still shows.
+  const offered = flag.opts.filter(([, , needs]) => supported(flags, needs));
+  const opts: Opt[] = value && !offered.some(([v]) => v === value) ? [...offered, [value, labelOf(flag, value) === value ? `${value} (set by hand)` : labelOf(flag, value)]] : offered;
+  const td = game ? flags.title_defaults?.[flag.name] : undefined;
+  const lacking = flag.screen && flags.screen?.[flag.screen] === false ? SCREEN_NEEDS[flag.screen] : "";
   return (
     <DropdownItem
       label={flag.label}
-      description={`${flag.desc}. ${flag.name}`}
-      rgOptions={[{ data: "", label: inherited(flag, flags, game) }, ...opts.map(([data, label]) => ({ data, label }))]}
+      description={`${lacking && `${lacking}. `}${flag.desc}.${game ? "" : appliesTo(flag, flags)} ${flag.name}`}
+      rgOptions={[
+        { data: "", label: inherited(flag, flags, game) },
+        ...opts.map(([data, label]) => ({ data, label: data === td ? `${label} (this game's default)` : label })),
+      ]}
       selectedOption={value}
-      disabled={props.disabled}
+      disabled={props.disabled || (!value && (!!lacking || !withOn(flag, flags, game)))}
       onChange={(o) => props.change(flag.name, o.data || null)}
     />
   );
@@ -89,7 +116,9 @@ export function FlagsPage() {
   const game = !!titleId;
   const mine = game ? flags.game ?? {} : flags.global;
   const disabled = !game && !flags.global_supported;
-  const shown = (x: Flag) => !x.needs || flags.supports?.[x.needs] === true;
+  // A row whose values are all title-gated shows only where one of them is offered (or the file sets one).
+  const shown = (x: Flag) =>
+    supported(flags, x.needs) && (!x.opts.length || x.opts.some(([, , needs]) => supported(flags, needs)) || mine[x.name] !== undefined);
   const change = async (key: string, value: string | null) => {
     setFlags((f) => {
       if (!f) return f;
@@ -122,8 +151,9 @@ export function FlagsPage() {
                     label={game ? `Flags of ${name || titleId}` : "Flags for every game"}
                     description={
                       (game
-                        ? "Set here, a flag wins over everything else for this game; the first entry is what it gets otherwise. "
-                        : "A game's own flags and its title defaults win over these. ") +
+                        ? "A flag set here is used instead of the game's default and the one for every game. If the Graphics tab or the " +
+                          "Home menu has the same setting, the choice made there is used. The first entry is what the game gets otherwise. "
+                        : "A game's own flags and its defaults are used instead of these. ") +
                       (t.note ? `${t.note} ` : "") +
                       "Applies from the next game start"
                     }

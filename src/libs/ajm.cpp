@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/deviceThread.h"
+#include "common/soundStats.h"
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
@@ -8,6 +9,7 @@
 #include "libs/ajm/decoder.h"
 #include "libs/ajm/mp3_decoder.h"
 #include "libs/ajm/opus_decoder.h"
+#include "libs/ajm/pcm_decoder.h"
 #include "libs/ajm/resampler.h"
 #include "kernel/longWait.h"
 #include "libs/audio.h"
@@ -30,7 +32,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <chrono>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
@@ -89,6 +93,7 @@ enum class AjmCodec : uint32_t {
 	DecAt9           = 1,
 	DecM4aac         = 2,
 	DecUnknownNewABI = 14,
+	DecPcm           = 23, // (the name is ours)
 	DecOpus          = 24,
 };
 
@@ -96,6 +101,9 @@ constexpr int32_t AJM_ERROR_INVALID_CONTEXT     = static_cast<int32_t>(0x8093000
 constexpr int32_t AJM_ERROR_INVALID_PARAMETER   = static_cast<int32_t>(0x80930005u);
 constexpr int32_t AJM_ERROR_OUT_OF_RESOURCES    = static_cast<int32_t>(0x80930007u);
 constexpr int32_t AJM_ERROR_CODEC_NOT_SUPPORTED = static_cast<int32_t>(0x80930008u);
+constexpr int32_t AJM_ERROR_CODEC_REGISTERED    = static_cast<int32_t>(0x80930009u); // (this name and the next two are ours)
+constexpr int32_t AJM_ERROR_CODEC_UNREGISTERED  = static_cast<int32_t>(0x8093000Au);
+constexpr int32_t AJM_ERROR_CODEC_IN_USE        = static_cast<int32_t>(0x8093000Du);
 constexpr int32_t AJM_ERROR_JOB_CREATION        = static_cast<int32_t>(0x80930012u);
 constexpr size_t  AJM_JOB_CONTROL_SIZE          = 48;
 constexpr size_t  AJM_JOB_RUN_SIZE              = 64;
@@ -157,7 +165,7 @@ static const char* AjmCodecName(uint32_t codec) {
 		case 12: return "CELP16 decoder";
 		case 13: return "CELP16 encoder";
 		case 22: return "HE-VAG decoder";
-		case 23: return "LPCM decoder";
+		case static_cast<uint32_t>(AjmCodec::DecPcm): return "PCM";
 		case static_cast<uint32_t>(AjmCodec::DecOpus): return "Opus decoder";
 		default: return "unknown";
 	}
@@ -207,7 +215,46 @@ int KYTY_SYSV_ABI AjmDecMp3ParseFrame(const void* bitstream, size_t size, int pa
 	return OK;
 }
 
+// KYTY_SOUND_STUDY=1 (measurement): what the decoders' time goes to, every 10 s on stderr. "seen": decodes whose decoder had
+// taken in exactly the same bytes since its reset as an earlier decode had (same output, could come from a table); "ahead":
+// decodes whose input already stood, unchanged, behind the bytes of the instance's previous decode, inside the buffer the
+// title gave then (could have been made ahead); margins: from the batch's end to the title's wait for it.
+struct AjmStudy {
+	std::mutex                   mutex;
+	std::unordered_set<uint64_t> chains;
+	uint64_t decodes = 0, ns = 0, bytes_in = 0, bytes_out = 0, seen = 0, seen_ns = 0, seen_bytes_out = 0, ahead = 0, ahead_ns = 0, max_ns = 0;
+	uint64_t per_codec[32] {}, per_codec_ns[32] {};
+	uint64_t waits = 0, late = 0, margin[6] {}; // margins: < 0, < 1 ms, < 2, < 5, < 10, more
+	uint64_t report_ns = 0;
+};
+static bool AjmStudyOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SOUND_STUDY");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+static AjmStudy& AjmGetStudy() {
+	static auto* study = new AjmStudy;
+	return *study;
+}
+static uint64_t AjmStudyHash(uint64_t h, const void* data, size_t size) {
+	const auto* p = static_cast<const uint8_t*>(data);
+	for (; size >= 8; size -= 8, p += 8) {
+		uint64_t w;
+		std::memcpy(&w, p, 8);
+		h = (h ^ w) * 0x9e3779b97f4a7c15ull;
+		h ^= h >> 32u;
+	}
+	uint64_t w = size;
+	std::memcpy(reinterpret_cast<uint8_t*>(&w) + 1, p, std::min<size_t>(size, 7));
+	h = (h ^ w) * 0x9e3779b97f4a7c15ull;
+	return h ^ (h >> 29u);
+}
+
 struct AjmInstanceState {
+	uint64_t             study_chain = 0;        // (AjmStudy) the bytes taken in since the reset
+	std::vector<uint8_t> study_rest;             // (AjmStudy) the input the previous decode left
 	uint32_t                    context = 0;
 	uint32_t                    codec   = 0;
 	uint64_t                    flags   = 0;
@@ -229,10 +276,17 @@ static std::mutex                                   g_ajm_instances_mutex;
 static std::unordered_map<uint32_t, AjmInstancePtr> g_ajm_instances;
 static std::bitset<AJM_INSTANCE_INDEX_MASK + 1>     g_ajm_used_indices;
 
+// The contexts sceAjmInitialize handed out, each with the codecs registered in it (bit = codec id, all below 32). A console keeps codecs per context, so two
+// libraries of one title that each make their own do not meet in it. Under g_ajm_instances_mutex.
+static std::unordered_map<uint32_t, uint32_t> g_ajm_contexts;
+static uint32_t                               g_ajm_next_context = 1;
+constexpr size_t                              AJM_CONTEXTS_MAX   = 256; // (a title that never finalizes one does not grow the table without end)
+
 static bool AjmCodecIsSupported(uint32_t codec) {
 	return codec == static_cast<uint32_t>(AjmCodec::DecMp3) ||
 	       codec == static_cast<uint32_t>(AjmCodec::DecAt9) ||
 	       codec == static_cast<uint32_t>(AjmCodec::DecM4aac) ||
+	       codec == static_cast<uint32_t>(AjmCodec::DecPcm) ||
 	       codec == static_cast<uint32_t>(AjmCodec::DecOpus) ||
 	       codec == static_cast<uint32_t>(AjmCodec::DecUnknownNewABI);
 }
@@ -245,8 +299,11 @@ static bool AjmLogCodecSupport(uint32_t codec) {
 			std::printf("AJM codec=%u, name=%s\n", codec, AjmCodecName(codec));
 		}
 	} else {
-		std::printf("AJM codec=%u, name=%s\n", codec, AjmCodecName(codec));
-		std::printf("AJM unsupported codec=%u (%s)\n", codec, AjmCodecName(codec));
+		static std::atomic<uint32_t> said {0}; // (once a codec; 31 stands for all that have no such id)
+		const uint32_t               bit = 1u << std::min(codec, 31u);
+		if ((said.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+			std::printf("AJM unsupported codec=%u (%s)\n", codec, AjmCodecName(codec));
+		}
 	}
 	return supported;
 }
@@ -261,16 +318,37 @@ static std::unique_ptr<AjmDecoder> AjmCreateDecoder(uint32_t codec, uint64_t fla
 		channels = 2;
 	}
 
+	if (codec == static_cast<uint32_t>(AjmCodec::DecPcm)) {
+		const auto output = (flags >> AJM_INSTANCE_FLAG_FORMAT_OFFSET) & AJM_INSTANCE_FLAG_FORMAT_MASK;
+		if (output > static_cast<uint32_t>(AjmSampleEncoding::Float)) {
+			if (static std::atomic_bool said {false}; !said.exchange(true, std::memory_order_relaxed)) {
+				std::printf("AJM: PCM (codec 23) with output encoding %" PRIu64 " (flags 0x%" PRIx64 ") is refused: it is not known\n", output, flags);
+			}
+			return {};
+		}
+	}
+
 	const auto encoding = AjmGetFlagSampleEncoding(flags);
 	switch (codec) {
 		case static_cast<uint32_t>(AjmCodec::DecMp3):
 			return std::make_unique<AjmMp3Decoder>(channels, 48000, encoding, flags);
 		case static_cast<uint32_t>(AjmCodec::DecAt9):
-			return std::make_unique<AjmAt9Decoder>(channels, 48000, encoding, flags);
+		{
+			auto decoder = std::make_unique<AjmAt9Decoder>(channels, 48000, encoding, flags);
+			// KYTY_AJM_AT9_ENDS=0: a job that fits reports 0, and input behind the end of a trimmed stream stays unconsumed.
+			static const bool ends = [] {
+				const char* v = std::getenv("KYTY_AJM_AT9_ENDS");
+				return v == nullptr || std::atoi(v) != 0;
+			}();
+			decoder->SetJobEnds(ends);
+			return decoder;
+		}
 		case static_cast<uint32_t>(AjmCodec::DecM4aac):
 			return std::make_unique<AjmAacDecoder>(channels, 48000, encoding, flags);
 		case static_cast<uint32_t>(AjmCodec::DecOpus):
 			return std::make_unique<AjmOpusDecoder>(channels, encoding);
+		case static_cast<uint32_t>(AjmCodec::DecPcm):
+			return std::make_unique<AjmPcmDecoder>(channels, encoding);
 		default: break;
 	}
 
@@ -448,7 +526,7 @@ static bool AjmCodecIsValid(uint32_t codec) {
 		case 13:
 		case static_cast<uint32_t>(AjmCodec::DecUnknownNewABI):
 		case 22:
-		case 23:
+		case static_cast<uint32_t>(AjmCodec::DecPcm):
 		case static_cast<uint32_t>(AjmCodec::DecOpus): return true;
 		default: return false;
 	}
@@ -486,24 +564,93 @@ static bool AjmIsValid(const AjmInstanceState* state) {
 	return state != nullptr && state->decoder != nullptr;
 }
 
-static AjmDecodeResult AjmDecodeInstance(uint32_t instance, AjmInstanceState* state, const void* input,
+static AjmDecodeResult AjmDecodeInstanceRaw(uint32_t instance, AjmInstanceState* state, const void* input,
                                          size_t input_size, void* output, size_t output_size,
                                          bool multiple_frames) {
 	if (!AjmIsValid(state)) {
 		return AjmInvalidInstanceResult();
 	}
 
+	const bool pcm = state->codec == static_cast<uint32_t>(AjmCodec::DecPcm);
+	multiple_frames |= pcm; // PCM has no frames: a job for a single one takes what it can too
 	// The resampler requires one complete decoded packet per decoder call.
-	if (state->codec == static_cast<uint32_t>(AjmCodec::DecOpus) &&
+	if ((pcm || state->codec == static_cast<uint32_t>(AjmCodec::DecOpus)) &&
 	    (state->flags & AJM_INSTANCE_FLAG_RESAMPLE) != 0) {
 		auto resampled = state->resampler.Decode(*state->decoder, state->flags, input, input_size, output,
-		                                         output_size, multiple_frames, &state->gapless);
+		                                         output_size, multiple_frames, &state->gapless, pcm);
+		if (pcm) {
+			// Behind the last sample of a trimmed stream the input is taken without sound, as without the resampler (pcm_decoder.h).
+			if (input != nullptr && state->gapless.IsEnd()) {
+				resampled.input_consumed = input_size;
+			}
+			resampled.frames = resampled.input_consumed != 0 ? 1 : 0; // (the decoder's blocks are Kyty's own)
+		}
 		AjmLogDecodeFailure(instance, resampled, input, input_size, output_size);
 		return resampled;
 	}
 	auto decode_result = state->decoder->Decode(input, input_size, output, output_size, multiple_frames,
-	                              &state->gapless);
+	                                            &state->gapless);
 	AjmLogDecodeFailure(instance, decode_result, input, input_size, output_size);
+	return decode_result;
+}
+
+static AjmDecodeResult AjmDecodeInstance(uint32_t instance, AjmInstanceState* state, const void* input,
+                                         size_t input_size, void* output, size_t output_size,
+                                         bool multiple_frames) {
+	const auto t0            = AjmStudyOn() && AjmIsValid(state) ? Common::Sound::NowNs() : 0;
+	auto       decode_result = AjmDecodeInstanceRaw(instance, state, input, input_size, output, output_size, multiple_frames);
+	if (t0 != 0 && input != nullptr) {
+		const auto  ns       = Common::Sound::NowNs() - t0;
+		const auto  consumed = std::min<size_t>(decode_result.input_consumed, input_size);
+		const auto* bytes    = static_cast<const uint8_t*>(input);
+		const bool  ahead    = consumed != 0 && state->study_rest.size() >= consumed &&
+		                   std::memcmp(state->study_rest.data(), bytes, consumed) == 0;
+		state->study_rest.assign(bytes + consumed, bytes + input_size);
+		state->study_chain = AjmStudyHash(state->study_chain + state->codec + 1, bytes, consumed);
+		auto&           st = AjmGetStudy();
+		std::lock_guard lock(st.mutex);
+		const bool      seen = consumed != 0 && !st.chains.insert(state->study_chain).second;
+		st.decodes++;
+		st.ns += ns;
+		st.max_ns = std::max<uint64_t>(st.max_ns, ns);
+		st.bytes_in += consumed;
+		st.bytes_out += decode_result.output_written;
+		st.per_codec[state->codec & 31u]++;
+		st.per_codec_ns[state->codec & 31u] += ns;
+		if (seen) {
+			st.seen++;
+			st.seen_ns += ns;
+			st.seen_bytes_out += decode_result.output_written;
+		}
+		if (ahead) {
+			st.ahead++;
+			st.ahead_ns += ns;
+		}
+		if (st.report_ns == 0) {
+			st.report_ns = t0;
+		}
+		if (t0 - st.report_ns > 10000000000ull) {
+			std::fprintf(stderr, "[ajm] study: %llu decodes %.1f ms (max %.2f) in %llu out %llu; seen %llu %.1f ms %llu bytes; ahead %llu %.1f ms; "
+			             "waits %llu late %llu margins %llu %llu %llu %llu %llu; chains %zu; codecs",
+			             (unsigned long long)st.decodes, st.ns / 1e6, st.max_ns / 1e6, (unsigned long long)st.bytes_in,
+			             (unsigned long long)st.bytes_out, (unsigned long long)st.seen, st.seen_ns / 1e6, (unsigned long long)st.seen_bytes_out,
+			             (unsigned long long)st.ahead, st.ahead_ns / 1e6, (unsigned long long)st.waits, (unsigned long long)st.late,
+			             (unsigned long long)st.margin[1], (unsigned long long)st.margin[2], (unsigned long long)st.margin[3],
+			             (unsigned long long)st.margin[4], (unsigned long long)st.margin[5], st.chains.size());
+			for (int c = 0; c < 32; c++) {
+				if (st.per_codec[c] != 0) {
+					std::fprintf(stderr, " %d:%llu/%.1fms", c, (unsigned long long)st.per_codec[c], st.per_codec_ns[c] / 1e6);
+				}
+			}
+			std::fprintf(stderr, "\n");
+			st.decodes = st.ns = st.max_ns = st.bytes_in = st.bytes_out = st.seen = st.seen_ns = st.seen_bytes_out = st.ahead = st.ahead_ns = 0;
+			st.waits = st.late = 0;
+			std::memset(st.margin, 0, sizeof(st.margin));
+			std::memset(st.per_codec, 0, sizeof(st.per_codec));
+			std::memset(st.per_codec_ns, 0, sizeof(st.per_codec_ns));
+			st.report_ns = t0;
+		}
+	}
 	return decode_result;
 }
 
@@ -558,6 +705,14 @@ static AjmDecodeResult AjmDecodeSplitInstance(uint32_t instance, AjmInstanceStat
 	return result;
 }
 
+// A PCM (codec 23) instance is initialized or reset: its resampler begins at the first sample of what follows. The one title known (PPSA21480) initializes for every
+// block, and after a block that came short once more with the same input. The other codecs' resampler keeps what it holds. NOT CONFIRMED on a console (G348).
+static void AjmRestartPcm(AjmInstanceState* state) {
+	if (state->codec == static_cast<uint32_t>(AjmCodec::DecPcm)) {
+		state->resampler.Restart();
+	}
+}
+
 static AjmDecodeResult AjmInitializeInstance(AjmInstanceState* state, const void* codec_parameters,
                                              size_t codec_parameters_size) {
 	if (!AjmIsValid(state)) {
@@ -565,6 +720,9 @@ static AjmDecodeResult AjmInitializeInstance(AjmInstanceState* state, const void
 	}
 
 	state->gapless.Reset();
+	state->study_chain = 0;
+	state->study_rest.clear();
+	AjmRestartPcm(state);
 	return state->decoder->Initialize(codec_parameters, codec_parameters_size);
 }
 
@@ -586,6 +744,9 @@ static AjmDecodeResult AjmControlInstance(AjmInstanceState* state, uint64_t flag
 		                   (flags & AJM_FLAG_CONTROL_RESET) != 0);
 		sideband_input = static_cast<const uint8_t*>(sideband_input) + AJM_SIDEBAND_GAPLESS_SIZE;
 		sideband_input_size -= AJM_SIDEBAND_GAPLESS_SIZE;
+	}
+	if ((flags & (AJM_FLAG_CONTROL_RESET | AJM_FLAG_CONTROL_INITIALIZE)) != 0) {
+		AjmRestartPcm(state); // (before the same job's resample parameters, which can say the end of what now begins)
 	}
 	for (const auto flag : {AJM_FLAG_CONTROL_RESAMPLE, AJM_FLAG_CONTROL_RESAMPLE_EX}) {
 		if ((flags & flag) == 0) {
@@ -615,6 +776,8 @@ static AjmDecodeResult AjmControlInstance(AjmInstanceState* state, uint64_t flag
 	}
 	if ((flags & AJM_FLAG_CONTROL_RESET) != 0) {
 		state->gapless.Reset();
+		state->study_chain = 0;
+		state->study_rest.clear();
 		decoder->Reset();
 		result = decoder->MakeResult();
 	}
@@ -693,14 +856,23 @@ struct AjmJob {
 
 struct AjmBatchState {
 	std::atomic_uint32_t    pending {0};
+	std::atomic_uint64_t    done_ns {0}; // (AjmStudy)
 	std::mutex              mutex;
 	std::condition_variable done_cv;
 
 	void Finish() {
+		if (AjmStudyOn()) {
+			done_ns.store(Common::Sound::NowNs(), std::memory_order_release);
+		}
 		if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
 			std::scoped_lock lock(mutex);
 			done_cv.notify_all();
 		}
+	}
+
+	bool WaitFor(int us) {
+		std::unique_lock lock(mutex);
+		return done_cv.wait_for(lock, std::chrono::microseconds(us), [this] { return pending.load(std::memory_order_acquire) == 0; });
 	}
 
 	void Wait() {
@@ -736,15 +908,86 @@ static AjmQueue& AjmGetQueue() {
 	return *queue;
 }
 
+// KYTY_AJM_YIELD=<priority> (1-9; needs KYTY_AUDIO_RT): the title first. A worker takes its chain as a device (FIFO 10), then
+// decodes at that lower real-time priority, under the title's threads, and is raised again as soon as the title waits for a
+// batch, or when its chain is older than KYTY_AJM_YIELD_US (2000) at the next batch's start. Only the decoding runs low: the
+// locks shared with the title's threads are taken at the device's priority, so a lowered worker never holds one.
+struct AjmYieldWorker {
+	std::atomic_uint64_t low_since {0}; // 0: not lowered
+	pthread_t            thread {};
+};
+static const int g_ajm_yield = [] {
+	const char* v = std::getenv("KYTY_AJM_YIELD");
+	return v != nullptr ? std::clamp(std::atoi(v), 0, 9) : 0;
+}();
+static const uint64_t g_ajm_yield_ns = [] {
+	const char* v = std::getenv("KYTY_AJM_YIELD_US");
+	return static_cast<uint64_t>(v != nullptr ? std::max(std::atoi(v), 0) : 2000) * 1000u;
+}();
+static AjmYieldWorker       g_ajm_yield_workers[16];
+static std::atomic_int      g_ajm_yield_count {0};
+static std::atomic_int      g_ajm_waiters {0}; // the title's threads now waiting for a batch
+static std::atomic_uint64_t g_ajm_yield_chains {0}, g_ajm_yield_raised_wait {0}, g_ajm_yield_raised_late {0};
+static thread_local AjmYieldWorker* t_ajm_worker = nullptr;
+
+static bool AjmSetPriority(pthread_t thread, int priority) {
+	sched_param param {};
+	param.sched_priority = priority;
+	return pthread_setschedparam(thread, SCHED_FIFO, &param) == 0;
+}
+// Raises the lowered workers: all of them (older_than 0), or those lowered for that long. The workers never exit.
+static void AjmRaise(uint64_t older_than, std::atomic_uint64_t& counter) {
+	const int count = std::min(g_ajm_yield_count.load(std::memory_order_acquire), 16);
+	for (int i = 0; i < count; i++) {
+		auto& w     = g_ajm_yield_workers[i];
+		const auto since = w.low_since.load(std::memory_order_seq_cst);
+		const auto now   = Common::Sound::NowNs();
+		if (since != 0 && (older_than == 0 || (now > since && now - since > older_than))) { // (stays marked: a raise that crosses the lowering is made again)
+			AjmSetPriority(w.thread, 10);
+			counter.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+}
+static void AjmYieldBegin() {
+	if (t_ajm_worker == nullptr || g_ajm_waiters.load(std::memory_order_seq_cst) != 0) {
+		return;
+	}
+	g_ajm_yield_chains.fetch_add(1, std::memory_order_relaxed);
+	t_ajm_worker->low_since.store(Common::Sound::NowNs(), std::memory_order_seq_cst); // before: a raiser must see it lowered
+	AjmSetPriority(pthread_self(), g_ajm_yield);
+	if (g_ajm_waiters.load(std::memory_order_seq_cst) != 0) { // a wait began meanwhile and may have missed this worker
+		t_ajm_worker->low_since.store(0, std::memory_order_seq_cst);
+		AjmSetPriority(pthread_self(), 10);
+	}
+}
+static void AjmYieldEnd() {
+	if (t_ajm_worker != nullptr) {
+		t_ajm_worker->low_since.store(0, std::memory_order_seq_cst);
+		AjmSetPriority(pthread_self(), 10);
+		static std::atomic_uint64_t report {0};
+		const auto                  now  = Common::Sound::NowNs();
+		auto                        last = report.load(std::memory_order_relaxed);
+		if (now - last > 10000000000ull && report.compare_exchange_strong(last, now)) {
+			std::fprintf(stderr, "[ajm] yield: %llu chains lowered, raised %llu for a wait, %llu for their age\n",
+			             (unsigned long long)g_ajm_yield_chains.exchange(0), (unsigned long long)g_ajm_yield_raised_wait.exchange(0),
+			             (unsigned long long)g_ajm_yield_raised_late.exchange(0));
+		}
+	}
+}
+
 static void AjmRunChain(AjmChain& chain) {
 	auto& state = *chain.state;
 	{
 		std::unique_lock lock(state.order_mutex);
 		state.order_cv.wait(lock, [&] { return state.serving == chain.ticket; });
 	}
+	const auto t0 = Common::Sound::NowNs();
+	AjmYieldBegin();
 	for (auto& job: chain.jobs) {
 		job.run(&state);
 	}
+	AjmYieldEnd();
+	Common::Sound::g_decode_ns.fetch_add(Common::Sound::NowNs() - t0, std::memory_order_relaxed);
 	{
 		std::scoped_lock lock(state.order_mutex);
 		state.serving++;
@@ -759,7 +1002,16 @@ static void AjmWorkerMain() {
 #endif
 	// Chains come in bursts; at a low P-state a worker would decode up to twice as slowly.
 	Common::Thread::RunAtTopClock("KYTY_UCLAMP");
-	Common::Thread::RunAsDevice("KYTY_AUDIO_RT");
+	if (Common::Thread::RunAsDevice("KYTY_AUDIO_RT") && g_ajm_yield != 0) {
+		static std::mutex register_mutex;
+		std::lock_guard   lock(register_mutex);
+		const int         i = g_ajm_yield_count.load(std::memory_order_relaxed);
+		if (i < 16) {
+			g_ajm_yield_workers[i].thread = pthread_self();
+			t_ajm_worker                  = &g_ajm_yield_workers[i];
+			g_ajm_yield_count.store(i + 1, std::memory_order_release);
+		}
+	}
 	auto& queue = AjmGetQueue();
 	for (;;) {
 		AjmChain chain;
@@ -790,8 +1042,12 @@ static int AjmWorkerCountLocked(AjmQueue& queue) {
 // Tickets are taken and chains queued under one lock, so the queue never holds a chain ahead of an
 // earlier chain of the same instance and a worker never waits on a chain queued behind it.
 static void AjmSubmit(std::vector<AjmChain>& chains) {
+	if (g_ajm_yield != 0) {
+		AjmRaise(std::max<uint64_t>(g_ajm_yield_ns, 1), g_ajm_yield_raised_late);
+	}
 	auto& queue    = AjmGetQueue();
 	bool  run_here = false;
+	int   wakes    = 0;
 	{
 		std::scoped_lock lock(queue.mutex);
 		for (auto& chain: chains) {
@@ -803,6 +1059,7 @@ static void AjmSubmit(std::vector<AjmChain>& chains) {
 			for (; queue.workers_started < workers; queue.workers_started++) {
 				std::thread(AjmWorkerMain).detach();
 			}
+			wakes = static_cast<int>(std::min<size_t>(chains.size(), static_cast<size_t>(workers)));
 			for (auto& chain: chains) {
 				queue.chains.push_back(std::move(chain));
 			}
@@ -813,7 +1070,11 @@ static void AjmSubmit(std::vector<AjmChain>& chains) {
 			AjmRunChain(chain);
 		}
 	} else {
-		queue.cv.notify_all();
+		// One worker a chain: the others would take a CPU from the title only to find the queue empty. A busy worker
+		// looks at the queue again before it sleeps.
+		for (int i = 0; i < wakes; i++) {
+			queue.cv.notify_one();
+		}
 	}
 }
 
@@ -842,7 +1103,13 @@ int KYTY_SYSV_ABI AjmInitialize(int64_t reserved, uint32_t* context) {
 		LOGF("\t ignoring reserved = 0x%016" PRIx64 "\n", static_cast<uint64_t>(reserved));
 	}
 
-	*context = 1;
+	std::scoped_lock lock(g_ajm_instances_mutex);
+	if (g_ajm_contexts.size() >= AJM_CONTEXTS_MAX) {
+		std::printf("AJM: %zu contexts are open, no further one is made\n", g_ajm_contexts.size());
+		return AJM_ERROR_OUT_OF_RESOURCES;
+	}
+	*context                 = g_ajm_next_context++;
+	g_ajm_contexts[*context] = 0;
 
 	return OK;
 }
@@ -850,9 +1117,13 @@ int KYTY_SYSV_ABI AjmInitialize(int64_t reserved, uint32_t* context) {
 int KYTY_SYSV_ABI AjmFinalize(uint32_t context) {
 	PRINT_NAME();
 	LOGF("\t context = %" PRIu32 "\n", context);
+	std::scoped_lock lock(g_ajm_instances_mutex);
+	g_ajm_contexts.erase(context);
 	return OK;
 }
 
+// The answers of a PS5 (13.590.001, not from inside a title; AnyPS5's libSceAjm notes): ids 0 to 4, 12 to 14 and 22 to 24 can be registered, once a context; one
+// with a live instance stays. A second register was seen on 12.40 too (obSCEne).
 int KYTY_SYSV_ABI AjmModuleRegister(uint32_t context, uint32_t codec, int64_t reserved) {
 	PRINT_NAME();
 
@@ -866,12 +1137,20 @@ int KYTY_SYSV_ABI AjmModuleRegister(uint32_t context, uint32_t codec, int64_t re
 	const auto valid     = AjmCodecIsValid(codec);
 	const auto supported = valid && AjmLogCodecSupport(codec);
 	int        result    = OK;
-	if (context != 1) {
-		result = AJM_ERROR_INVALID_CONTEXT;
-	} else if (!valid) {
-		result = AJM_ERROR_INVALID_PARAMETER;
-	} else if (!supported) {
-		result = AJM_ERROR_CODEC_NOT_SUPPORTED;
+	{
+		std::scoped_lock lock(g_ajm_instances_mutex);
+		const auto       known = g_ajm_contexts.find(context);
+		if (known == g_ajm_contexts.end()) {
+			result = AJM_ERROR_INVALID_CONTEXT;
+		} else if (!valid) {
+			result = AJM_ERROR_INVALID_PARAMETER;
+		} else if ((known->second & (1u << codec)) != 0) {
+			result = AJM_ERROR_CODEC_REGISTERED;
+		} else {
+			// (one Kyty has no decoder for counts as registered as well: a title that goes on all the same gets its instances, as before)
+			known->second |= 1u << codec;
+			result = supported ? OK : AJM_ERROR_CODEC_NOT_SUPPORTED;
+		}
 	}
 
 	if (!supported) {
@@ -884,6 +1163,22 @@ int KYTY_SYSV_ABI AjmModuleRegister(uint32_t context, uint32_t codec, int64_t re
 int KYTY_SYSV_ABI AjmModuleUnregister(uint32_t context, uint32_t codec) {
 	PRINT_NAME();
 	LOGF("\t context = %" PRIu32 ", codec = %" PRIu32 "\n", context, codec);
+	std::scoped_lock lock(g_ajm_instances_mutex);
+	const auto       known = g_ajm_contexts.find(context);
+	if (known == g_ajm_contexts.end()) {
+		return AJM_ERROR_INVALID_CONTEXT;
+	}
+	if (!AjmCodecIsValid(codec)) {
+		return AJM_ERROR_INVALID_PARAMETER;
+	}
+	if ((known->second & (1u << codec)) == 0) {
+		return AJM_ERROR_CODEC_UNREGISTERED;
+	}
+	if (std::any_of(g_ajm_instances.begin(), g_ajm_instances.end(),
+	                [context, codec](const auto& i) { return i.second->context == context && i.second->codec == codec; })) {
+		return AJM_ERROR_CODEC_IN_USE;
+	}
+	known->second &= ~(1u << codec);
 	return OK;
 }
 
@@ -892,13 +1187,31 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 	PRINT_NAME();
 
 	EXIT_NOT_IMPLEMENTED(instance == nullptr);
-	const auto supported = AjmLogCodecSupport(codec);
+	{
+		std::scoped_lock lock(g_ajm_instances_mutex);
+		const auto       known = g_ajm_contexts.find(context);
+		if (known == g_ajm_contexts.end()) {
+			return AJM_ERROR_INVALID_CONTEXT;
+		}
+		// A PS5 refuses an instance of a codec that is not registered (measured in a process that is no title). Here it is made all the same and said once a codec: a
+		// title or library that got its instance so far is not to lose its sound over this. An id beyond the 32 there is room for is none.
+		if (codec >= 32) {
+			return AJM_ERROR_CODEC_UNREGISTERED;
+		}
+		static uint32_t said = 0; // (under the lock; once a codec)
+		if ((known->second & (1u << codec)) == 0 && (said & (1u << codec)) == 0) {
+			said |= 1u << codec;
+			std::printf("AJM: an instance of codec %u (%s), which is not registered in context %u: made all the same\n", codec, AjmCodecName(codec), context);
+		}
+	}
+	(void)AjmLogCodecSupport(codec);
 
 	auto state     = std::make_shared<AjmInstanceState>();
 	state->context = context;
 	state->codec   = codec;
 	state->flags   = flags;
 	state->decoder = AjmCreateDecoder(codec, flags);
+	const bool no_decoder = state->decoder == nullptr;
 
 	{
 		// The lowest free index: a live instance's id is never handed out again.
@@ -921,8 +1234,12 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 	     "\t flags    = 0x%016" PRIx64 "\n"
 	     "\t instance = 0x%08" PRIx32 "\n",
 	     context, codec, flags, *instance);
-	if (!supported) {
-		LOGF("\t unsupported codec instance created without decoder\n");
+	if (no_decoder) {
+		// Once a codec: such a voice is silent, and nothing else says why.
+		static std::atomic<uint32_t> said {0};
+		if ((said.fetch_or(1u << codec, std::memory_order_relaxed) & (1u << codec)) == 0) {
+			std::printf("AJM: Kyty has no decoder for codec %u (%s): its instances are made, but their jobs fail and give no sound\n", codec, AjmCodecName(codec));
+		}
 	}
 
 	return OK;
@@ -987,10 +1304,18 @@ int KYTY_SYSV_ABI AjmBatchStart(uint32_t context, const AjmBatchInfo* info, int 
 	EXIT_NOT_IMPLEMENTED(batch == nullptr);
 
 	(void)context;
-	(void)priority;
 
 	if (error != nullptr) {
 		std::memset(error, 0, sizeof(AjmBatchError));
+	}
+	// As a PS5 (13.590.001): an empty batch is refused, whatever its priority. The error record stays clear.
+	if (info->offset == 0) {
+		return AJM_ERROR_INVALID_PARAMETER;
+	}
+	// The priority does nothing here, and none is refused: a PS5 took 20 to 100 from a process that is no title, but titles with FMOD start their batches with 10
+	// (PPSA12544, PPSA36082) and give up their ATRAC9 sound on an error. One outside 10 to 100 is said once.
+	if (static std::atomic_bool said {false}; (priority < 10 || priority > 100) && !said.exchange(true, std::memory_order_relaxed)) {
+		std::printf("AJM: a batch is started with priority %d (10 to 100 are usual); it runs like any other\n", priority);
 	}
 
 	*batch = g_ajm_next_batch.fetch_add(1, std::memory_order_relaxed);
@@ -1062,9 +1387,32 @@ int KYTY_SYSV_ABI AjmBatchWait(uint32_t context, uint32_t batch, uint32_t timeou
 			g_ajm_batches.erase(it);
 		}
 	}
+	if (state != nullptr && AjmStudyOn()) {
+		const bool      late   = state->pending.load(std::memory_order_acquire) != 0;
+		const auto      margin = late ? 0 : Common::Sound::NowNs() - state->done_ns.load(std::memory_order_acquire);
+		auto&           st     = AjmGetStudy();
+		std::lock_guard lock(st.mutex);
+		st.waits++;
+		st.late += late ? 1u : 0u;
+		if (!late) {
+			st.margin[margin < 1000000 ? 1 : margin < 2000000 ? 2 : margin < 5000000 ? 3 : margin < 10000000 ? 4 : 5]++;
+		}
+	}
 	if (state != nullptr && state->pending.load(std::memory_order_acquire) != 0) {
 		LibKernel::LongWait long_wait("ajm_batch_wait", state.get(), __builtin_return_address(0), batch);
-		state->Wait();
+		const auto t0 = Common::Sound::NowNs();
+		if (g_ajm_yield != 0) {
+			g_ajm_waiters.fetch_add(1, std::memory_order_seq_cst);
+			do {
+				AjmRaise(0, g_ajm_yield_raised_wait);
+			} while (!state->WaitFor(500));
+			g_ajm_waiters.fetch_sub(1, std::memory_order_seq_cst);
+		} else {
+			state->Wait();
+		}
+		if (Common::Sound::OnMainThread()) {
+			Common::Sound::g_main_wait_ns.fetch_add(Common::Sound::NowNs() - t0, std::memory_order_relaxed);
+		}
 	}
 
 	if (error != nullptr) {

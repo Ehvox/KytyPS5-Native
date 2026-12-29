@@ -13,7 +13,7 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Change | Switch | Default |
 |---|---|---|
 | The title's files are opened with `POSIX_FADV_RANDOM`: the page cache no longer reads ahead data the title never asks for (disk reads ~1.5x the title's before, ~1x after) | `KYTY_APR_FADVISE=random\|normal\|sequential` | random |
-| Reads of the submissions behind a queue's front are issued early; submissions that end in completion signals are passed too | `KYTY_APR_LOOKAHEAD=<n>` | title default 4 |
+| Reads of the submissions behind a queue's front are issued early; submissions that end in completion signals are passed too | `KYTY_APR_LOOKAHEAD=<n>` | 2 for every title |
 | APR read-ahead into the page cache (Kim Hagen) | `KYTY_APR_READAHEAD_MB=32` | off |
 | AMM automatic pool: a map takes one free range that holds it (best fit) before gathering pieces. Tile commits were cut into ~4 physical pieces each; the single AMM worker was busy 2.3-3.2 s of every 5 s while driving, now 0.9-1.7 s | - | on |
 | Direct memory arena: `KYTY_DIRECT_MEMORY_MB` raises (never lowers) the direct arena; that title asks 121 MiB more than a base console reports (onlinermm, #2) | `KYTY_DIRECT_MEMORY_MB` | 12800 for the open-world title |
@@ -25,10 +25,14 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 |---|---|---|
 | GPU mapping calls return at once; the wait moves to the next GPU submission. Better in play on the BC-250 | `KYTY_NATIVE_GPU_VA_DEFER=1` | on for the open-world title |
 | Page-table updates use `AMDGPU_VM_EXPLICIT_SYNC` when the kernel has it (kernel 0030/0031): a remap no longer waits for all of the title's GPU work | probed at start | on |
+| On a kernel whose GEM_VA takes no explicit-sync flag, Valve's SteamOS 7.3 GEM_VA2 (amdgpu 3.66+): a mapping call's REPLACE and MAP ops go out as one ioctl with explicit sync. Only probed when the flag probe fails, so the BC-250 kernels never see it | `KYTY_NATIVE_GPU_VA2=0` turns it off | on where available |
+| superkeka's SafeForms scan beside the translator, read only (Vad's sk-native-poc) | `KYTY_NATIVE_GPU_SCAN_SHADOW=1` | off |
 | A ring's highest finished sequence answers `WAIT_CS` for every earlier one (Kim Hagen) | - | on |
 | GPU-only memory (type 11) as write-combined, unsnooped buffers. Dead end for this title: its watchdog asserts | `KYTY_NATIVE_GPU_GARLIC=1` | off |
 | Settings the PM4 translator read per draw and per submission (one ~170,000 times a second) are read once: ~4% of the translator thread | - | on |
-| GemBacking's lock without timing (plain mutex) | `KYTY_GEM_LOCK_STATS=0` | stats on |
+| GemBacking's lock with timing (`[gem-lock]` lines) | `KYTY_GEM_LOCK_STATS=1` | off, a plain mutex |
+| Look-ups of guest addresses keep their last ranges until a mapping changes, finished GPU writes are dropped once a frame (`2`: each kept range is compared with a fresh look-up, differences are logged) | `KYTY_NATIVE_GPU_KEEP_RANGES=0` turns it off | on; PPSA07631: 5 % less CPU on the submitting thread |
+| A `.zar` request that cuts blocks at its ends is one read of the drive instead of up to three in a row (zstd and LZ4 archives) | `KYTY_ZAR_ONE_READ=0` turns it off | on; PPSA07631: 36 % fewer reads, freezes after the first picture 5 to 11 % shorter |
 
 ## Threads and waits (Linux)
 
@@ -37,7 +41,8 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Event flags wake only the waiters a set releases, in order, each one's clear mode applied before the next (Kim Hagen) | `KYTY_EVENT_FLAG_WAKE_ALL=1` restores wake-all | on |
 | Guest waits sleep until signalled instead of waking every 10 ms | `KYTY_GUEST_WAIT_SLICE_US=10000` restores slices | on |
 | Guest signals arrive only as host signals; exiting threads stop taking them before their TLS is freed (from nmzik's signal-poll work) | - | on |
-| `KYTY_FLIP_RATE=0\|1\|2` overrides the flip rate a title asks for (Kim Hagen) | `KYTY_FLIP_RATE` | title's own (the open-world title defaults to 1; HOME menu "Flip rate cap" toggles it live) |
+| `KYTY_FLIP_RATE=0\|1\|2` overrides the flip rate a title asks for (Kim Hagen); `40`: 40 frames a second, for a 120 Hz screen with VRR (elsewhere 30) | `KYTY_FLIP_RATE` | title's own (the open-world title defaults to 1; HOME menu "Frame rate cap" sets it live) |
+| A game that takes no smaller time step than its own frame rate allows keeps its speed above it: the smallest step follows the frame rate cap, live. For titles with a `time_step` entry in `beta/title-defaults` (the open-world title's three ids) | `KYTY_REAL_TIME_STEP=0` turns it off | on |
 
 ## Upscaling, frame generation, HDR
 
@@ -46,20 +51,35 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Upscaler profiles: `kytyps5-run.sh` picks a tested profile and its title defaults by itself; a TAA profile for the open-world title (`beta/title-profiles/`, also its US/EU and JP ids) | game TAA, HLX (FSR 4 / HelixSR), FSR 3 FG |
 | Merged the beta fork's main through `b37cf543`: HLX profile, render presets as eboot patches (quality 1440p->4K, balanced 1296p, performance 1080p); the run script sets up HLX (HelixSR zip, helper, Proton) by itself | |
 | HDR: a title's HDR final composite (`upscale_composite.hdr`; the open-world title's from Vad). The final pass the title actually draws picks the variant. In HDR a profile with only an SDR composite keeps the game's TAA | |
+| An upscaler that has too little memory waits and starts by itself when there is room again, for all it took last time and 64 MiB more, 10 s on end at first and up to 10 min 40 s after starts that did not last; one that runs gives its memory back when the system runs short. Frame generation goes on beside one that waits | On by default. `KYTY_HLX_MEMORY_GUARD=0`: it starts even where it does not fit and stays when the system runs short; one that ends for lack of memory has failed then, and does not come back by itself |
+| A stopped upscaler's shared images are freed when the GPU itself has shown that it is through every frame that used them, not a second after the last use | On by default since 2026-12-24, for every upscaler. `KYTY_HLX_DEFER_FREE=0`: after a second, as before |
+| An upscaler's shared images and its context take the render and output sizes in use, not always those of 4K: at 2560x1440 FSR 3.1.4 (Kyty) takes 334 MiB instead of 706, HLX FSR 4 477 instead of 677. When the game draws a larger picture later, the upscaler starts again with larger ones | On by default since 2026-12-25, for every title; no row in the menu any more, and a line of the former one is not read. `KYTY_UPSCALER_FIT=0` in the game's settings file: always for 4K |
+| The open-world title with an upscaler at its last pass: the title's own TAA runs again, and its glow and other effects are made from what it writes. The one pass that adds them to the scene reads the raw scene, straight from the title's own image, so the upscaler still gets that one. Before, the glow was made from the raw scene, which moves a little every frame: the light of small lamps flickered, and was too bright. The pass is named in the title's profile (`effects_pass`) | On by default since 2026-12-26. `KYTY_UPSCALER_EFFECTS_FROM_TAA=0`: the TAA is dropped, as before |
 | HLX composite route (the open-world title): the colour copy into HLX clamps each pixel to its 8 neighbours (`despeckle4.s`), since the route skips the title's TAA that averaged away single-pixel noise; fixes black specks on water with HLX FSR 4 / DLSS (lonewolf0622x) | `KYTY_HLX_DESPECKLE=0` turns it off |
+| A second controller is a player only once it joins with its PS button (Player 1, Player 2, Cancel), as on a PS5; a title that counts its users starts solo with several controllers on. Until one is used, player 1 is the one that comes first in Steam (its Reorder Controllers), when Steam Input knows the controllers. The first controller used is player 1: a wireless adapter that shows a pad nobody holds does not keep that place. A player whose controller goes off keeps its place; the Controllers page has it leave | On by default. `KYTY_PAD_PLAYERS=all`: every connected controller is a player, as before. It replaces `KYTY_PAD_FOLLOW` |
+| A controller's page in the menu (and the Decky plugin): how bright its light bar is, a dead zone for its sticks, where its triggers start and end. For this game or all games, per kind of controller; the format is in `src/libs/padProfiles.h` | Bright, off and the whole way by default: a title reads what it read before |
+| A title's message boxes (sceMsgDialog) and its save-data dialog (sceSaveDataDialog: list of saves, overwrite and delete questions, no space, progress) are shown over the picture and wait for the player. Only the player's own button overwrites or deletes a save; before, the first save and "Yes" were answered unseen | On by default since 2026-12-25. `KYTY_MSG_DIALOG=0`: message boxes are answered with their first button, unseen. `KYTY_SAVE_DIALOG=0`: save dialogs are declined, unseen (no save chosen, nothing overwritten or deleted) |
+| A title's ATRAC9 decode jobs (sceAjm) say what ran out, input or output room, as on a console, and take the input that follows the last sample of a trimmed sound | On by default since 2026-12-25. `KYTY_AJM_AT9_ENDS=0`: a job that fits reports 0, and that input stays unconsumed |
+| The names, symbols and relocations that only the loader reads stay out of the title's memory, so the rest of its last writable page is zero, as console patches expect it that keep their data there | On by default, `KYTY_LINK_TABLES_APART=0` copies them there as before |
+| The console's dialog for parts of a game that are not installed (scePlayGoDialog) is over and accepted as soon as it opens: Kyty installs nothing. A title that waits for its end no longer waits for ever | |
 | In-game menu: the upscaler and frame generation choice is saved per title (`~/.config/KytyPS5-Native/menu/<title>`) and sticks across restarts (env file > menu > title defaults); the open-world title starts with the game's TAA at native resolution. The menu says when a render resolution change needs a restart | |
 | Frame generation HUD-less frame from the title's own composite, so FSR 3 stops interpolating the HUD (minimap, money, prompts); also at output 1080 and at a working height in fixed 2x (onlinermm, #3). SDR only | `KYTY_FRAMEGEN_HUDLESS=0` turns it off |
 | Frame generation: at the screen's border, where a source position is off screen, the current frame's own pixel, faded in: a vignette no longer shows as a frame in fast motion | `KYTY_FRAMEGEN_EDGE=0` turns it off |
 | Frame generation: a shadow that stays on screen over moving ground (the player's or a vehicle's own) is no longer dragged with the ground's vectors: where the sources disagree and the unmoved pixel agrees better, the current frame | `KYTY_FRAMEGEN_LOCAL=0` turns it off; `strength,lo,hi` tunes it (default `1,0.10,0.30`) |
 | Frame generation: the edge of something that stays on screen in front of fast ground (the player on a motorbike) is no longer dragged along as a copy | `KYTY_FRAMEGEN_PG=0` turns it off |
 | Frame generation: a steadier shadow mask for the fix above, so fine detail (skyscraper windows) flickers less and shadows get no bright specks | `KYTY_FRAMEGEN_STEADY=0` turns it off |
+| Without VRR the title's vblanks follow the display's (59.94 a second on such a TV), so no picture is repeated or dropped every 16 s | `KYTY_VBLANK_FOLLOW=0` turns it off; `KYTY_VBLANK_LEAD_MS` (6): how long before the display's |
+| Without VRR and without frame generation, on a screen of 120 Hz: a frame that has missed its vblank by a little is shown at the refresh in between, not a whole vblank late (52 frames a second: held for 2 or 3 refreshes in place of 2 or 4). The title is told what it was told before | `KYTY_FRAMEGEN_PACE=0` turns it off |
+| Frame generation at 2x, FSR 3 and MAKO FG: with VRR the real frame is shown midway between two generated ones (before, FSR 3's stood for one refresh only); at a fixed refresh rate each picture gets the refresh nearest to its time, and the game is no longer held to half the refresh rate | `KYTY_FRAMEGEN_PACE=0` turns it off; `KYTY_FRAMEGEN_PACE_LEAD`, `KYTY_FRAMEGEN_DRAW_AHEAD` (the names with `KYTY_MAKO_FG_` still work) |
+| Pictures are timed by what the display takes: no more a second than Steam's frame limit lets through, so none waits in line behind it, with VRR also in a game without frame generation; and on a screen of 90 or 144 Hz without VRR the pictures of 2x go out at the screen's own refreshes (at 144 Hz up to 120 a second in place of 60) | `KYTY_DISPLAY_PACE=0` turns it off |
+| Frame generation (FSR 3, fixed 2x): optical flow can read the frame itself at its half-size grid (bilinear, as the copy's blit) instead of a half-size copy made every frame; the FidelityFX Vulkan backend batches its barriers, drops end-of-frame transitions and discards it did not need, and keeps the views of Kyty's depth, motion and HUD-less images (David, a49d9386c and 57616c144) | `KYTY_FRAMEGEN_FLOW_DIRECT=0` turns the first off (on by default); the backend part has no switch |
 
 ## Patches and menus
 
 | Change | Notes |
 |---|---|
 | PS Patch System XML files: `--game-patch <file>.xml`; patch numbers kept as written | |
-| `kytyps5-run.sh` installs shipped PS Patch System files on first start (bc250-emulators ships deFIATer's pack, and ZiZc3's VI-Patch v1.7 for version 01.002.001); a local copy in the package's `patches/` wins | |
+| `kytyps5-run.sh` installs shipped PS Patch System files on first start (bc250-emulators ships deFIATer's pack, and ZiZc3's VI-Patch v1.9.5 for versions 01.002.001 and 01.002.002 with a port to 01.003.001 for all three title IDs, `beta/patches/`; Freecam is left out, it gives a black picture in Kyty; and `beta/patches/*.xml`: an offline mode and an opening movie skip for Gran Turismo 7 01.710.000, from GT7Patcher, and a skip of Rayman Legends Retold's forced update screen); a local copy in the package's `patches/` wins | |
 | Game menu: the patch list fits the screen (smaller rows, the window follows the selection, a scroll bar) | |
 | `--addcont-dir=` in the launch options; a missing `.zar`'s folder is found | |
 
@@ -70,6 +90,7 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | ACM convolution reverb and its FFT run: phone calls and boomboxes were silent (erewego) | - |
 | Run a game without logging | `KYTYPS5_LOG=0` |
 | A DualSense on Bluetooth can skip the HD-haptics stream (report 0x39, ~47 a second), which makes BlueZ drop the pad after minutes on some adapters (bluez#2431): its haptics then drive the rumble motors and the pad speaker's sound plays on the main output; USB and USB Bluetooth bridges unchanged (capnclaww180, PR #6) | `KYTY_DUALSENSE_BT_HAPTICS=0` |
+| The pad speaker port can answer as the controller for every pad except a DualShock 4, as it did for all pads before 23bb9775. PPSA38500 then sends its controller-speaker sounds (phone calls) to that port, and Kyty plays a pad speaker port no pad takes on the main output at the speaker volume. Told there is no pad speaker, the title plays them through its own main mix, which was far too loud with an Xbox pad on a BC-250 | `KYTY_PAD_SPEAKER_PORT=controller` |
 | The game's unit (Steam unloaded) runs with `MemorySwapMax=0`: the emulator's own memory (~0.7 GB) is never swapped to disk; swapped heaps, stacks and guest code cost a 0.1-0.25 ms disk read per touch, dozens per frame in the heaviest scenes | `KYTYPS5_SWAP=1` allows swap |
 | The AppImage ships what the kytyps5-native-git package does: the HLX upscaler helper (built with Arch's wineg++ against NVIDIA's public NGX headers), the official HelixSR 3.4.1 release zip (complete and unmodified, as its licence asks) and VI-Patch v1.7's PS Patch System file; kytyps5-run finds the HelixSR zip next to itself before `/usr/share/helixsr` (`packaging/appimage/hlx-extras.sh`, CI job appimage) | - |
 | Direct present: the log names the video-out format; `KYTY_DIRECT_PRESENT_RGBA_TEST=1` shows R8G8B8A8 buffers as XRGB8888 (colours swapped, measurement only) | test only |
@@ -79,6 +100,7 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Change | Notes |
 |---|---|
 | An AppImage, `KytyPS5-Native-x86_64.AppImage`, built and released by CI on every push to `bc250` (`packaging/appimage/`) | `--doctor` checks the requirements, `--install-helper` installs kyty-lodhw as a service, adds the user to `render` and turns zswap's shrinker off, `--add-shortcuts <folder> [--prune]` adds the folder's games to Steam (collection KytyPS5) with bc250-emulators' syncer; update information for AppImageUpdate |
+| The emulator is compiled by a profile of real runs of seven titles (`tools/pgo/`, `src/profileGuided.cmake`): on a PC the scan of the game's commands was 10 % and their translation 21 % faster in a recording with a profile of part of it | `-DKYTY_PGO=OFF` builds without, `COUNT` an emulator that counts. Written by clang 23; clang 21 cannot read it ("unsupported instrumentation profile format version") and builds without it. So CI's builds have none, for they are made with Ubuntu 24.04's clang |
 | CI builds the fork with the native upscaler and frame generation, for x86-64-v3 / Zen 2 (as the kytyps5-native-git package) | |
 
 ## Kernel (linux-cachyos-bc250, stable and RC)

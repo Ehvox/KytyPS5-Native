@@ -11,7 +11,7 @@
 #include "common/threads.h"
 #include "common/timer.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/native_gpu/nativeShadow.h"
@@ -20,9 +20,12 @@
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/gameMenu.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
+#include "common/liveFlags.h"
+#include "graphics/presentation/menuPause.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
@@ -184,6 +187,12 @@ static void RefreshDisplayLuminance(SDL_Window* window) {
 #else
 static void RefreshDisplayLuminance(SDL_Window* /*window*/) {}
 #endif
+
+// The refresh rate of the display the window is on (Vrr::DisplayHz).
+static void RefreshDisplayHz(SDL_Window* window) {
+	const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+	VideoOut::Vrr::NoteWindowDisplayHz(mode != nullptr ? mode->refresh_rate : 0.0f);
+}
 
 constexpr const char* KYTY_SDL_WINDOW_CAPTION = "Game";
 
@@ -451,7 +460,7 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
 			break;
-		case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+		case SDL_EVENT_WINDOW_DISPLAY_CHANGED: RefreshDisplayHz(window); [[fallthrough]];
 		case SDL_EVENT_WINDOW_HDR_STATE_CHANGED: RefreshDisplayLuminance(window); break;
 		default:
 			LOGF("Window %" PRIu32 " got unknown event %" PRIu32 "\n", window_event.windowID,
@@ -462,6 +471,7 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 
 void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	switch (display.type) {
+		case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED: RefreshDisplayHz(window); break;
 		case SDL_EVENT_DISPLAY_ORIENTATION: {
 			LOGF("Display %" PRIu32 " changed orientation to %d - ", display.displayID,
 			     static_cast<int>(display.data1));
@@ -488,6 +498,7 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 // sticks centred, triggers released, no touch: ResetInputState, as the system overlay does; no rotation) while the menu
 // holds the pads. Closed: the sticks and triggers as they are now, so a stick released while the menu was open does not
 // stay pushed in the game. Buttons held across the close are not pressed for the game; their releases reach it as before.
+// (The headset's controllers: SetState of gameMenu.cpp.)
 static void SyncPadsForMenu(bool opened, double time_s) {
 	if (opened) {
 		Controller::ResetInputState();
@@ -539,11 +550,6 @@ void WindowContext::ProcessEvent(double time_s) {
 					Controller::CycleKeyboardPlayer();
 				}
 				return;
-			case SDLK_F9: // BC-250 native GPU shadow path: show native or Vulkan frames
-				if (pressed) {
-					NativeGpu::ShadowToggleNativeFrames();
-				}
-				return;
 #if defined(__APPLE__)
 			case SDLK_P:
 				if ((event->key.mod & SDL_KMOD_GUI) == 0) {
@@ -567,11 +573,28 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (const int sync = TakeGameMenuPadSync(); sync != 0) {
 		SyncPadsForMenu(sync == 1, time_s);
 	}
+	// Graphics::MenuPause on: the title is also told its controller was taken while the menu is up, as a console does
+	// while its own menu is up; with the status flag (libSystemService) this is what a title pauses on. Compared on
+	// every input event, so the menu's own row takes effect with the press that changes it.
+	{
+		static bool marked = false;
+		if (const bool want = MenuPause::On() && GameMenuOpen(); want != marked) {
+			marked = want;
+			Controller::SetPadIntercepted(want);
+			// One line per change (the player's doing, so few): shows in live.log when the title was told.
+			Common::Live::Stat(want ? "[menu] pause with the Home menu: menu open, pad samples marked intercepted"
+			                        : "[menu] pause with the Home menu: pad samples no longer marked");
+		}
+	}
 	if (menu_took) {
 		return;
 	}
 	if (ProcessSystemOverlayInput(*event)) {
 		return;
+	}
+	if ((event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP || event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) &&
+	    static_cast<int>(event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION ? event->gaxis.which : event->gbutton.which) == Controller::HEADSET_PAD_ID) {
+		return; // (the title reads the headset's controllers itself)
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
 		ProcessWindowEvent(event->window);
@@ -923,6 +946,7 @@ static void WindowCreate(WindowContext& context) {
 	}
 
 	RefreshDisplayLuminance(context.window);
+	RefreshDisplayHz(context.window);
 	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	MarkGamescopeWindow(context.window);
 	HostInputInit(context.window);
@@ -959,8 +983,6 @@ void WindowRun() {
 	EXIT_IF(g_window == nullptr);
 
 	g_window->Run();
-	Common::LockGuard lock(g_window->render_context->GetMutex());
-	g_window->render_context->GetPipelineCache().Save();
 }
 
 void WindowShutdown() {

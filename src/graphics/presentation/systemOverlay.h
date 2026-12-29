@@ -13,6 +13,10 @@
 union SDL_Event;
 struct SDL_Window;
 
+namespace Libs::Vr {
+class HeadsetOverlay;
+} // namespace Libs::Vr
+
 namespace Libs::Graphics {
 
 struct GraphicContext;
@@ -22,7 +26,8 @@ struct SystemOverlayVisualState {
 	uint64_t revision;
 };
 
-void                     InitializeSplashScreen(const std::filesystem::path& sce_sys);
+void                     InitializeSplashScreen(const std::filesystem::path& sce_sys,
+                                                const std::filesystem::path& overlay = {});
 void                     HideSplashScreen();
 void                     InitializeSystemOverlayInput(SDL_Window* window);
 void                     ShutdownSystemOverlayInput();
@@ -43,6 +48,9 @@ public:
 
 	[[nodiscard]] bool PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_t image_count);
 	void               Record(vk::CommandBuffer command, vk::ImageView target);
+	// After Record, outside of rendering: the same frame again, without what lies behind the menu, into the headset's
+	// picture. False when none is due or nothing changed; else the caller hands over the tick of its submission.
+	[[nodiscard]] bool RecordForHeadset(vk::CommandBuffer command, Vr::HeadsetOverlay& headset);
 	void               ReleaseVulkan();
 
 private:

@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,8 @@ using Libs::Graphics::NativeGpu::LabelOracle;
 using Libs::Graphics::NativeGpu::Pm4Segment;
 using Libs::Graphics::NativeGpu::TrackerPoint;
 using Libs::Graphics::NativeGpu::WaitCond;
+using Libs::Graphics::NativeGpu::CpuCondWrite;
+using Libs::Graphics::NativeGpu::ForEachMemoryWait;
 using Libs::Graphics::NativeGpu::LodStatsHandoff;
 using Libs::Graphics::NativeGpu::LodStatsMode;
 using Libs::Graphics::NativeGpu::ParseLodStatsMode;
@@ -192,6 +195,25 @@ void TestNopsOnly() {
 	Check(pkts.size() == 2, "no body packets from NOPs");
 }
 
+// libPsml's PSSR packet (R_PSSR, pssr.h: version 2 body, 92 dwords): the GPU's CP would skip it, and without
+// KYTY_NATIVE_PSSR the translator emits nothing for it (it is noted once, never refused, never run twice).
+void TestPssrNop() {
+	constexpr uint32_t R_PSSR = 0x1Bu;
+	Pm4Translator        t;
+	std::vector<uint32_t> dcb;
+	std::vector<uint32_t> body(92, 0u);
+	body[52] = 0x32525350u; // the Extension's magic
+	body[53] = 40u;         // its dwords
+	Append(dcb, IT_NOP, body, false, R_PSSR);
+	Append(dcb, IT_NOP, std::vector<uint32_t>(52, 0u), false, R_PSSR); // a version 1 packet
+	auto r = t.Translate(dcb);
+	Check(r.ok, "a DCB with PSSR packets translates");
+	Check(r.stats.nops == 2, "both PSSR NOPs counted as NOPs");
+	auto pkts = Decode(r.ib);
+	CheckPreambleHead(pkts);
+	Check(pkts.size() == 2, "nothing is emitted for a PSSR packet by default");
+}
+
 void TestContextShadowAcrossDcbs() {
 	Pm4Translator t;
 	std::vector<uint32_t> dcb1;
@@ -303,6 +325,21 @@ void TestIndirectTablesVerbatim() {
 	Check(r4.ok && r4.stats.loads_verbatim == 1 && r4.stats.changed_ops[IT_SET_SH_REG_INDIRECT] == 0 &&
 	          std::search(r4.ib.begin(), r4.ib.end(), cs.begin(), cs.end()) != r4.ib.end(),
 	      "a compute table under a graphics-type header runs as written on the gfx ring");
+}
+
+// A UCONFIG table holding libSceAgc's reset defaults (UconfigResetDefault: 0x35-0x3c, 0x2bb-0x2bf, ...) runs as written
+// when every pair passes, like any other table. (It was expanded into SETs for a day; the hang that prompted it was the
+// table's memory not being resident, agcWords.cpp.)
+void TestIndirectUconfigResetTableAsWritten() {
+	Pm4Translator         t;
+	std::vector<uint32_t> reset_pairs = {0x25Bu, 0x8040u, 0x35u, 0u, 0x38u, 2u};
+	std::vector<uint32_t> dcb;
+	AppendIndirect(dcb, IT_SET_UCONFIG_REG_INDIRECT, reset_pairs, 0x80000000u);
+	auto r = t.Translate(dcb);
+	Check(r.ok && r.stats.loads_verbatim == 1, "a UCONFIG table with reset defaults runs as written");
+	Check(std::search(r.ib.begin(), r.ib.end(), dcb.begin(), dcb.end()) != r.ib.end(), "the table packet is in the IB");
+	uint32_t bad = 0;
+	Check(ValidateNativeIb(r.ib, false, &bad, NativeIbKind::Gfx), "the IB passes the check");
 }
 
 void TestIndirectShComputeBit() {
@@ -615,6 +652,31 @@ void TestDmaData() {
 		Append(unknown, 0x50u, {0x0u, 0x1000u, 0x2u, 0x2000u, 0x2u, 256u}, false);
 		auto ru = dropper.Translate(unknown);
 		Check(ru.ok && ru.stats.dma_data == 1 && ru.unknown_ops.empty(), "an unknown opcode is left out and the buffer goes on");
+	}
+	{
+		// Packets a title's own builder may write: INDEX_TYPE, SET_CONTEXT_REG_INDEX, SET_SH_REG_INDEX, INDEX_ATTRIBUTES_INDIRECT.
+		Pm4Translator         rare;
+		std::vector<uint32_t> own;
+		Append(own, 0x2Au, {1u}, false);
+		Append(own, 0x6Au, {(2u << 28u) | 0x10Fu, 0x3f800000u, 0x40000000u}, false);
+		Append(own, 0x9Bu, {(3u << 28u) | 0x4Cu, 0x11u, 0x22u}, false);
+		Append(own, 0x9Bu, {0x4Eu, 0x33u}, false); // INDEX 0: the CP drops it
+		alignas(16) uint32_t entries[8] = {0u, 0u, 0u, 0u, 0x10000000u, 0x2u, 300u, 1u};
+		const auto           table      = reinterpret_cast<uint64_t>(entries);
+		Append(own, 0x91u, {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u), 1u}, false);
+		const auto ro = rare.Translate(own);
+		Check(ro.ok && ro.unknown_ops.empty(), "a title's own register packets are translated");
+		const auto pk  = Decode(ro.ib);
+		const auto set = [&](uint32_t op, uint32_t reg, uint32_t value) {
+			return std::any_of(pk.begin(), pk.end(), [&](const Packet& p) { return p.op == op && p.body.size() == 2 && p.body[0] == reg && p.body[1] == value; });
+		};
+		Check(set(0x7Au, (2u << 28u) | 0x243u, 1u), "INDEX_TYPE sets VGT_INDEX_TYPE by its index form");
+		Check(set(0x69u, 0x10Fu, 0x3f800000u) && set(0x69u, 0x110u, 0x40000000u), "SET_CONTEXT_REG_INDEX sets its registers");
+		Check(set(0x76u, 0x4Cu, 0x11u) && set(0x76u, 0x4Du, 0x22u) && !set(0x76u, 0x4Eu, 0x33u), "SET_SH_REG_INDEX sets with INDEX 3 only");
+		Check(Count(pk, 0x91u) == 1 && Count(pk, 0x6Au) == 0 && Count(pk, 0x9Bu) == 0 && Count(pk, 0x2Au) == 0, "INDEX_ATTRIBUTES_INDIRECT goes as written");
+		std::vector<uint32_t> hang;
+		Append(hang, 0x6Au, {(1u << 28u) | 0x10Fu, 0u}, false);
+		Check(!rare.Translate(hang).ok, "an INDEX the PFP hangs on is refused");
 	}
 	std::vector<uint32_t> gds;
 	Append(gds, 0x50u, {1u << 20u, 0x1000u, 0x2u, 0x0u, 0x0u, 4u}, false);
@@ -1350,7 +1412,8 @@ void TestDisplayCopy() {
 	constexpr uint64_t kDcc    = 0x2107c01000ull;
 	constexpr uint32_t kCtx    = 0x08000005u; // a flip's interrupt context: bit 27, the request's low byte
 	static uint64_t    noted[2] = {};
-	static uint32_t    words[2] = {};
+	static uint32_t    words[3] = {};
+	static bool        no_import = false; // DisplayCopy::no_import of the copy below
 	const auto copies = [](Pm4Translator::DisplayCopy* out, size_t max) -> size_t {
 		Check(max >= 1, "room for the copies");
 		Pm4Translator::DisplayCopy c;
@@ -1362,14 +1425,16 @@ void TestDisplayCopy() {
 		c.table     = kTable;
 		c.width     = 3840;
 		c.height    = 2160;
+		c.no_import = no_import;
 		out[0]      = c;
 		return 1;
 	};
-	const auto dcc = [](uint64_t source, uint64_t at, uint32_t dcc6, uint32_t dcc7) {
+	const auto dcc = [](uint64_t source, uint64_t at, uint32_t dcc6, uint32_t dcc7, uint32_t control) {
 		noted[0] = source;
 		noted[1] = at;
 		words[0] = dcc6;
 		words[1] = dcc7;
+		words[2] = control;
 	};
 	const auto flip_source = [](uint32_t ctx) -> uint64_t { return ctx == kCtx ? kLabel : 0; };
 	// libSceAgc's flip: a RELEASE_MEM into the buffer's label that raises the flip's interrupt context.
@@ -1428,9 +1493,52 @@ void TestDisplayCopy() {
 		constexpr uint32_t kDcc7 = static_cast<uint32_t>(kDcc >> 16u);
 		Check(r.ok && r.stats.display_copies == 1 && ud != nullptr, "a flip into a label of the title's own carries the pass too");
 		Check(ud->body[3] == kDcc6 && ud->body[4] == kDcc7, "the source's DCC dwords follow the title's color target");
-		Check(noted[0] == kSource && noted[1] == kDcc && words[0] == kDcc6 && words[1] == kDcc7, "and are told to the other translators");
+		Check(noted[0] == kSource && noted[1] == kDcc && words[0] == kDcc6 && words[1] == kDcc7 && words[2] == 0x00080208u,
+		      "and are told to the other translators, with the DCC_CONTROL");
 		Check(HasRef(r.refs, kDcc, 160ull << 10u, false), "the metadata is referenced");
 	}
+	// A layout the texture unit does not read (256B blocks, not independent: PPSA12544's 0x48): with no import that
+	// decompresses it, or one the presenter cannot make for this buffer (its carve refused: no_import), the buffer is drawn
+	// without DCC and its copy reads it plain; with one it can make, DCC stays.
+	for (const int arm: {0, 1, 2}) {
+		const bool decompress = arm != 0;
+		no_import             = arm == 2;
+		Libs::Graphics::NativeGpu::SetDisplayDccDecompressImport(decompress);
+		noted[0] = noted[1] = 0;
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetFenceAddress(0x2000001000ull);
+		t.SetDisplayCopies(kCode, copies, dcc, flip_source);
+		std::vector<uint32_t> dcb;
+		Append(dcb, IT_SET_CONTEXT_REG, {0x318u, static_cast<uint32_t>(kSource >> 8u)}, false);
+		Append(dcb, IT_SET_CONTEXT_REG, {0x31Cu, 0x10008028u}, false); // 8_8_8_8, DCC_ENABLE
+		Append(dcb, IT_SET_CONTEXT_REG, {0x31Eu, 0x00000048u}, false); // blocks of 256 and 256 bytes, not independent
+		Append(dcb, IT_SET_CONTEXT_REG, {0x325u, static_cast<uint32_t>(kDcc >> 8u)}, false);
+		Append(dcb, IT_SET_CONTEXT_REG, {0x3B8u, 0x4dc6c000u}, false);
+		Append(dcb, IT_DRAW_INDEX_AUTO, {3u, 2u}, false);
+		flip(dcb, kLabel, false);
+		auto          r    = t.Translate(dcb);
+		const auto    pkts = Decode(r.ib);
+		const Packet* ud   = user_data(pkts);
+		uint32_t      info = 0;
+		for (const auto& p: pkts) {
+			if (p.op == IT_SET_CONTEXT_REG && p.body.size() >= 2 && p.body[0] == 0x31Cu) {
+				info = p.body[1];
+			}
+		}
+		if (!decompress || no_import) {
+			Check(r.ok && info == 0x00008028u, no_import ? "an unreadable DCC layout the presenter cannot import: drawn without DCC"
+			                                             : "an unreadable DCC layout without a decompressing import: drawn without DCC");
+			Check(ud != nullptr && ud->body[3] == 0u && ud->body[4] == 0u && noted[0] == 0,
+			      "and its copy reads it plain (no DCC learned)");
+		} else {
+			Check(r.ok && info == 0x10008028u, "with a decompressing import the title's DCC stays");
+			Check(ud != nullptr && ud->body[3] != 0u && noted[0] == kSource && words[2] == 0x48u, "and is learned, with its DCC_CONTROL");
+		}
+	}
+	Libs::Graphics::NativeGpu::SetDisplayDccDecompressImport(false);
+	no_import = false;
 	{
 		Pm4Translator t;
 		t.SetComputeRing(true);
@@ -3561,6 +3669,88 @@ void TestComputeRingForQueue() {
 	Check(ComputeRingForQueue(0x20, 0u) == 0u, "no compute ring reported: ring 0");
 }
 
+// A block a worker thread still fills: label, WAIT_REG_MEM_64 for label == 1, then a chain to the dwords behind the label,
+// where the worker writes the real jump before it sets the label. The walk finds such labels before anything reads the buffer.
+void TestNextUnsetChainLabel() {
+	const uint32_t* rewind              = nullptr;
+	auto            NextUnsetChainLabel = [&rewind](std::span<const uint32_t>* in, const uint32_t* stop) {
+		return Libs::Graphics::NativeGpu::NextUnsetChainLabel(in, stop, &rewind);
+	};
+	std::printf("-- the labels a chain still waits for\n");
+	alignas(512) static uint32_t blocks[2][128];
+	static uint32_t              last[2] = {0xc0001000u, 0xaaaau};
+	auto lo    = [](const void* p) { return static_cast<uint32_t>(reinterpret_cast<uint64_t>(p)); };
+	auto hi    = [](const void* p) { return static_cast<uint32_t>(reinterpret_cast<uint64_t>(p) >> 32u); };
+	auto label = [](int i) { return reinterpret_cast<uint64_t>(blocks[i] + 62); };
+	auto set   = [&](int i, uint64_t v) { __atomic_store_n(reinterpret_cast<uint64_t*>(label(i)), v, __ATOMIC_RELEASE); };
+	auto fill  = [&](int i, uint32_t wait_low, const uint32_t* next, uint32_t size) {
+		std::memset(blocks[i], 0, sizeof(blocks[i]));
+		const uint32_t head[] = {0xc0079300u, 0x13u, lo(blocks[i] + 62), hi(blocks[i] + 62), wait_low, 0u, 0xffffffffu, 0xffffffffu, 4u,
+		                         0xc0023f00u, lo(blocks[i] + 64), hi(blocks[i] + 64), 0x0f300004u};
+		std::memcpy(blocks[i], head, sizeof(head));
+		const uint32_t jump[] = {0xc0023f00u, lo(next), hi(next), 0x00300000u | size};
+		std::memcpy(blocks[i] + 64, jump, sizeof(jump));
+	};
+	const std::span<const uint32_t> buf(blocks[0], 13);
+	fill(0, 1u, blocks[1], 13);
+	fill(1, 1u, last, 2);
+	auto at = buf;
+	Check(NextUnsetChainLabel(&at, nullptr) == label(0) && at.data() == blocks[0], "the first label, at its block");
+	set(0, 1);
+	Check(NextUnsetChainLabel(&at, nullptr) == label(1) && at.data() == blocks[1] && at.size() == 13, "once set: the next block's");
+	set(1, 1);
+	Check(NextUnsetChainLabel(&at, nullptr) == 0, "all set: none");
+	set(1, 0);
+	at = buf;
+	Check(NextUnsetChainLabel(&at, blocks[1]) == 0 && rewind == nullptr, "not past the stop");
+	{
+		// A REWIND in front of the jump: the walk ends there and says where, until the title sets it valid.
+		alignas(8) static uint32_t with_rewind[15];
+		with_rewind[0] = 0xc0005900u;
+		with_rewind[1] = 0; // (the cases run several times)
+		std::memcpy(with_rewind + 2, blocks[1], 13 * sizeof(uint32_t));
+		at = with_rewind;
+		Check(NextUnsetChainLabel(&at, nullptr) == 0 && rewind == with_rewind + 1, "a REWIND not set valid ends the walk");
+		at = with_rewind;
+		Check(NextUnsetChainLabel(&at, with_rewind) == 0 && rewind == nullptr, "a stop at the REWIND comes first");
+		with_rewind[1] = 0x80000000u;
+		at             = with_rewind;
+		Check(NextUnsetChainLabel(&at, nullptr) == label(1) && rewind == nullptr, "set valid: the label behind it");
+	}
+	{
+		// A call (no chain bit) to the dwords behind the label is the same jump.
+		uint32_t call[13];
+		std::memcpy(call, blocks[1], sizeof(call));
+		call[12] &= ~(1u << 20u);
+		at = call;
+		Check(NextUnsetChainLabel(&at, nullptr) == label(1), "a call behind the label");
+		// A call into a buffer that stops at a REWIND: what the caller has behind it is not looked at before.
+		alignas(8) static uint32_t called[4];
+		called[0] = 0xc0001000u;
+		called[1] = 0u;
+		called[2] = 0xc0005900u;
+		called[3] = 0u;
+		uint32_t caller[17] = {0xc0023f00u, lo(called), hi(called), 0x00000004u};
+		std::memcpy(caller + 4, blocks[1], 13 * sizeof(uint32_t));
+		at = caller;
+		Check(NextUnsetChainLabel(&at, nullptr) == 0 && rewind == called + 3, "a call that stops at a REWIND ends the walk there");
+		called[3] = 0x80000000u;
+		at        = caller;
+		Check(NextUnsetChainLabel(&at, nullptr) == label(1) && rewind == nullptr, "set valid: the caller's label behind the call");
+	}
+	fill(0, 2u, blocks[1], 13);
+	set(1, 1);
+	at = buf;
+	Check(NextUnsetChainLabel(&at, nullptr) == 0, "a wait for another value is not one");
+	fill(1, 1u, blocks[0], 13);
+	set(1, 1);
+	at = buf;
+	Check(NextUnsetChainLabel(&at, nullptr) == 0, "a chain loop ends");
+	const uint32_t cut[] = {0xc0079300u, 0x13u};
+	at = cut;
+	Check(NextUnsetChainLabel(&at, nullptr) == 0, "a packet cut short ends the walk");
+}
+
 void TestFlattenIndirectBuffers() {
 	auto ib = [](const std::vector<uint32_t>& target, bool chain) {
 		const auto va = reinterpret_cast<uint64_t>(target.data());
@@ -3648,9 +3838,12 @@ void TestFlattenIndirectBuffers() {
 	Check(FlattenIndirectBuffers(buf, &out) && out == std::vector<uint32_t>({0xc0001000u, 0xaaaau, 0xc0001000u, 0xbbbbu}),
 	      "a valid REWIND is dropped and a chain replaces the rest");
 
-	buf = nop_a;
+	buf.assign(16, 0u); // (what stands before the packet goes into the log)
+	buf.insert(buf.end(), nop_a.begin(), nop_a.end());
 	buf.insert(buf.end(), {0xc0005900u, 0x00000000u});
-	Check(!FlattenIndirectBuffers(buf, &out) && out.empty(), "a REWIND still waiting for the CPU is not inlined");
+	const auto rewind_start = std::chrono::steady_clock::now();
+	Check(!FlattenIndirectBuffers(std::span<const uint32_t>(buf).subspan(16), &out) && out.empty(), "a REWIND still waiting for the CPU is not inlined");
+	Check(std::chrono::steady_clock::now() - rewind_start >= std::chrono::milliseconds(50), "and it was waited for up to the limit (main sets 50 ms)");
 
 	// A command buffer of many chunks, each ending in a valid REWIND and a chain to the next.
 	std::vector<std::vector<uint32_t>> chunks(20);
@@ -4614,6 +4807,31 @@ void TestCpShadowClearState() {
 bool PackRestoreOn() {
 	const char* e = std::getenv("KYTY_NATIVE_GPU_PACK_RESTORE");
 	return e != nullptr && std::strcmp(e, "1") == 0;
+}
+
+// The tessellation ring registers are written behind VS_PARTIAL_FLUSH + VGT_FLUSH, and only once the title set rings.
+void TestTessellationRingFlush() {
+	std::vector<uint32_t> dcb;
+	Append(dcb, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+	auto events = [&](bool rings) {
+		Libs::Graphics::NativeGpu::SetTessellationRings(rings ? 0x1200130100ull : 0ull, rings ? 0x3fff8u : 0u, 0x1ffu);
+		Pm4Translator t;
+		Start(t, {}, {}, {});
+		auto r = t.Translate(dcb);
+		Check(r.ok, "tessellation ring preamble translates");
+		std::vector<uint32_t> seen;
+		for (auto& p: Decode(r.ib)) {
+			if (p.op == 0x46u && (p.body[0] == 0x40fu || p.body[0] == 0x24u)) {
+				seen.push_back(p.body[0]);
+			}
+			if (p.op == IT_SET_UCONFIG_REG && p.body[0] == 0x24eu) {
+				seen.push_back(0x24eu);
+			}
+		}
+		return seen;
+	};
+	Check(events(true) == std::vector<uint32_t>({0x40fu, 0x24u, 0x24eu}), "the VGT is flushed right before the tessellation rings");
+	Check(events(false).empty(), "no rings, no flush");
 }
 
 void TestGraphicsRestoreRuns() {
@@ -6182,6 +6400,28 @@ void TestCondExecRecount() {
 	Check(at + 5 + count + after.size() <= r.ib.size() && std::equal(after.begin(), after.end(), r.ib.begin() + at + 5 + count),
 	      "its count reaches exactly the translated range's end");
 	Check(PassesBothChecks(r.ib, NativeIbKind::Gfx), "the COND_EXEC passes both packet checks");
+	// An address that is still null: the COND_EXEC alone is left out, with the switch on or off.
+	for (const bool on: {false, true}) {
+		std::vector<uint32_t> cb = dcb;
+		cb[1] = cb[2] = 0u;
+		Pm4Translator n;
+		TestOracle    on_labels;
+		n.SetNativeLabels(&on_labels, kTrackerVa);
+		n.SetCondExec(on);
+		const auto rn   = n.Translate(cb);
+		bool       cond = false, draw = false;
+		for (size_t i = 0; i + 2 < rn.ib.size(); i++) {
+			cond = cond || (rn.ib[i] == Pkt3(IT_COND_EXEC_T, 4, false) && rn.ib[i + 1] == 0u && rn.ib[i + 2] == 0u);
+			draw = draw || (rn.ib[i] == range[0] && rn.ib[i + 1] == range[1] && rn.ib[i + 2] == range[2]);
+		}
+		Check(rn.ok && rn.stats.cond_execs == 0 && !cond && draw, "a COND_EXEC with a null address is left out, what it guards runs");
+		// As the passthrough hands it over: the packet alone, its range elsewhere.
+		Pm4Translator cut;
+		cut.SetNativeLabels(&on_labels, kTrackerVa);
+		cut.SetCondExec(on);
+		const auto rc = cut.Translate(std::span<const uint32_t>(cb).first(5));
+		Check(rc.ok && rc.stats.cond_execs == 0, "and so is the packet without its range");
+	}
 	bool unknown = false;
 	for (const auto& seg: r.segments) {
 		for (const auto& w: seg.writes) {
@@ -6990,6 +7230,118 @@ void TestCopyDataForms() {
 	}
 	const auto rm = m.Translate(copy(mem_to_mem | (2u << 30u), src, dst));
 	Check(!rm.ok && RefusedFor(rm, RefuseWhy::CopyDataForm), "COPY_DATA on MEC with ENGINE_SEL 2 refused, as on the gfx ring");
+}
+
+// COND_WRITE from memory to memory (libSceAgc's AgcCbCondWrite; the packet's fields as in Mesa's cp_pm4_table_data_gfx11.json):
+// as the title wrote it, or by the tracker; a register or scratch on either side is refused.
+void TestCondWrite() {
+	constexpr uint32_t         IT_COND_WRITE_T = 0x45u;
+	alignas(8) static uint32_t words[2]        = {5u, 0u};
+	const uint64_t             poll            = reinterpret_cast<uint64_t>(&words[0]);
+	const uint64_t             dst             = reinterpret_cast<uint64_t>(&words[1]);
+	auto body = [&](uint32_t control, uint32_t ref, uint32_t mask, uint64_t from, uint64_t to) {
+		return std::vector<uint32_t> {control, static_cast<uint32_t>(from), static_cast<uint32_t>(from >> 32u), ref, mask,
+		                              static_cast<uint32_t>(to), static_cast<uint32_t>(to >> 32u), 0x77u};
+	};
+	auto packet = [&](const std::vector<uint32_t>& b) {
+		std::vector<uint32_t> cb;
+		Append(cb, IT_COND_WRITE_T, b, false);
+		return cb;
+	};
+	for (const bool mec: {false, true}) {
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetAudit(true); // the refusals' reasons
+		t.SetComputeQueue(mec);
+		t.SetComputeRing(mec);
+		const NativeIbKind kind = mec ? NativeIbKind::Compute : NativeIbKind::Gfx;
+		const auto         b    = body(0x115u, 5u, 0xffu, poll, dst);
+		const auto         r    = t.Translate(packet(b));
+		Check(r.ok && r.stats.cond_writes == 1 && Count(Decode(r.ib), IT_COND_WRITE_T) == 1 &&
+		          std::search(r.ib.begin(), r.ib.end(), b.begin(), b.end()) != r.ib.end() && PassesBothChecks(r.ib, kind),
+		      "COND_WRITE from memory to memory goes to the GPU with the title's body");
+		// A register or scratch written, a register polled, the reserved function, an address off a dword.
+		for (const auto& bad: {body(0x013u, 5u, ~0u, poll, dst), body(0x213u, 5u, ~0u, poll, dst), body(0x103u, 5u, ~0u, poll, dst),
+		                       body(0x117u, 5u, ~0u, poll, dst), body(0x113u, 5u, ~0u, poll + 1u, dst), body(0x113u, 5u, ~0u, poll, dst + 2u)}) {
+			const auto rb = t.Translate(packet(bad));
+			Check(!rb.ok && RefusedFor(rb, RefuseWhy::CondWriteForm), "COND_WRITE outside the memory form refused");
+		}
+	}
+	{
+		// A wait behind it is not planned as met: nobody knows yet whether it writes.
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		auto cb = packet(body(0x113u, 5u, ~0u, poll, dst));
+		Append(cb, 0x3Cu, {0x13u, static_cast<uint32_t>(dst), static_cast<uint32_t>(dst >> 32u), 0x77u, ~0u, 4u}, false);
+		const auto r = t.Translate(cb);
+		bool unknown = false;
+		for (const auto& s: r.segments) {
+			for (const auto& w: s.writes) {
+				unknown = unknown || (w.addr == dst && !w.known && w.gpu);
+			}
+		}
+		Check(r.ok && unknown, "COND_WRITE's label is written by the GPU with a value not known when translating");
+	}
+	{
+		Pm4Translator t;
+		TestOracle    o;
+		o.unwritable = dst;
+		t.SetNativeLabels(&o, kTrackerVa);
+		const auto b   = body(0x113u, 5u, ~0u, poll, dst);
+		const auto r   = t.Translate(packet(b));
+		bool       cpu = false;
+		for (const auto& p: AllPoints(r)) {
+			cpu = cpu || (p.kind == TrackerPoint::Kind::CondWrite && p.addr == dst && p.data == b);
+		}
+		Check(r.ok && Count(Decode(r.ib), IT_COND_WRITE_T) == 0 && cpu, "the tracker gets the COND_WRITE the GPU cannot do");
+	}
+	// The tracker's side: a compare that holds writes, one that does not leaves the word.
+	struct Case {
+		uint32_t function, value, ref, mask;
+		bool     met;
+	};
+	for (const Case& c: {Case {3, 5, 5, ~0u, true}, Case {3, 6, 5, ~0u, false}, Case {5, 6, 5, ~0u, true}, Case {5, 4, 5, ~0u, false},
+	                     Case {1, 4, 5, ~0u, true}, Case {2, 6, 5, ~0u, false}, Case {4, 5, 5, ~0u, false}, Case {6, 6, 5, ~0u, true},
+	                     Case {0, 9, 5, ~0u, true}, Case {3, 0x105, 5, 0xffu, true}}) {
+		words[0] = c.value;
+		words[1] = 0x11u;
+		Check(CpuCondWrite(body(0x110u | c.function, c.ref, c.mask, poll, dst)) == c.met && words[1] == (c.met ? 0x77u : 0x11u),
+		      "COND_WRITE on the CPU writes when, and only when, the compare holds");
+	}
+	words[1] = 0x11u;
+	Check(!CpuCondWrite(body(0x013u, words[0], ~0u, poll, dst)) && words[1] == 0x11u, "the register form is not run on the CPU either");
+}
+
+// The hang dump's reading of an IB: every wait on memory, 32 and 64 bits, by its own compare function.
+void TestReadMemoryWaits() {
+	const uint64_t        addr = 0x1004278860ull;
+	std::vector<uint32_t> ib;
+	Append(ib, IT_DISPATCH_DIRECT, {1u, 1u, 1u, 1u}, false);
+	ib.push_back(0xffff1000u); // the one-dword NOP: its count is no length
+	const size_t first = ib.size();
+	Append(ib, 0x3Cu, {0x15u, static_cast<uint32_t>(addr), static_cast<uint32_t>(addr >> 32u), 0x1970u, ~0u, 0x19u}, false);
+	Append(ib, 0x3Cu, {0x05u, 0x1234u, 0u, 1u, ~0u, 4u}, false); // a register
+	const size_t second = ib.size();
+	Append(ib, 0x93u, {0x113u, static_cast<uint32_t>(addr) + 8u, static_cast<uint32_t>(addr >> 32u), 1u, 2u, ~0u, ~0u, 4u}, false);
+	std::vector<std::pair<size_t, WaitCond>> waits;
+	ForEachMemoryWait(ib, [&](size_t dw, const WaitCond& w) {
+		waits.emplace_back(dw, w);
+		return true;
+	});
+	Check(waits.size() == 2 && waits[0].first == first && waits[1].first == second, "both waits on memory, not the register's");
+	const WaitCond& a = waits[0].second;
+	const WaitCond& b = waits[1].second;
+	Check(a.addr == addr && a.ref == 0x1970u && a.mask == 0xffffffffull && a.function == 5 && !a.wide && !a.pfp, "the 32-bit wait's fields");
+	Check(a.Met(0x1970u) && a.Met(0x1971u) && !a.Met(0x196fu), "GREATER_EQUAL: a counter past the reference has met it");
+	Check(b.addr == addr + 8u && b.ref == 0x200000001ull && b.mask == ~0ull && b.function == 3 && b.wide && b.pfp, "the 64-bit wait's fields");
+	Check(b.Met(0x200000001ull) && !b.Met(1u), "the 64-bit wait compares both halves");
+	uint32_t n = 0;
+	ForEachMemoryWait(ib, [&](size_t, const WaitCond&) { return ++n < 1u; });
+	Check(n == 1, "stops when told to");
+	ForEachMemoryWait(std::span(ib).first(second + 4u), [&](size_t, const WaitCond&) { return ++n != 0u; });
+	Check(n == 2, "a wait cut off at the end is not read");
 }
 
 // An integer ATOMIC_MEM on MEC goes as written (probe atomicops and mecplain on compute ring 1, 2.11), and its value is
@@ -8251,6 +8603,379 @@ void TestTranslateFastSame() {
 
 void RunAllCases();
 
+// Stage 4.2 (G69): superkeka's passthrough (aab8ba46a, Pm4Forwarder::SetDirectSpans) in our translator. Adapted from
+// his TestPassthroughSpans: the plan's segments run as IB2s from the title's memory between the cuts the translator
+// walks; the copy takes the writes the plan kept, the waits and writes are the segment's, and a mismatch refuses the
+// buffer and leaves the translator as it was.
+void TestPassthroughSpans() {
+	using Libs::Graphics::NativeGpu::DirectReg;
+	using Libs::Graphics::NativeGpu::DirectRefusal;
+	using Libs::Graphics::NativeGpu::DirectSpan;
+	using Libs::Graphics::NativeGpu::DirectWait;
+	using Libs::Graphics::NativeGpu::DirectWrite;
+	using Libs::Graphics::NativeGpu::kCpShadowWaitOff;
+	using Libs::Graphics::NativeGpu::kCpShadowWaitOn;
+	alignas(8) static uint32_t label_words[2] = {};
+	const uint64_t             kLabel         = reinterpret_cast<uint64_t>(label_words);
+	// The title's buffer, in memory: the spans' dwords are never read but for a cut wait's packet.
+	std::vector<uint32_t> dcb;
+	Append(dcb, IT_SET_CONTEXT_REG, {0x10u, 5u}, false);
+	Append(dcb, IT_SET_SH_REG, {0x0Cu, 7u}, false);
+	Append(dcb, IT_NUM_INSTANCES, {2u}, false);
+	const uint32_t write_dw = static_cast<uint32_t>(dcb.size());
+	Append(dcb, IT_WRITE_DATA, {(5u << 8u) | (1u << 20u), static_cast<uint32_t>(kLabel), static_cast<uint32_t>(kLabel >> 32u), 1u}, false);
+	const uint32_t wait_dw = static_cast<uint32_t>(dcb.size());
+	Append(dcb, 0x3Cu, {0x13u, static_cast<uint32_t>(kLabel), static_cast<uint32_t>(kLabel >> 32u), 1u, 0xffffffffu, 4u}, false);
+	Append(dcb, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+	const uint32_t seg1 = static_cast<uint32_t>(dcb.size());
+	AppendGuestRelease(dcb, 0, 2, 0x202000400ull, 0, 0, 0x06000514u, 0x0800009cu); // a flip's interrupt: a cut
+	const uint32_t cut = static_cast<uint32_t>(dcb.size());
+	Append(dcb, IT_SET_CONTEXT_REG, {0x11u, 9u}, false);
+	Append(dcb, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+	const uint32_t seg2 = static_cast<uint32_t>(dcb.size()) - cut;
+	const uint64_t kVa  = reinterpret_cast<uint64_t>(dcb.data());
+	// What the translator walks: the cut alone.
+	const std::vector<uint32_t> stream(dcb.begin() + seg1, dcb.begin() + cut);
+	WaitCond wc;
+	wc.addr     = kLabel;
+	wc.ref      = 1u;
+	wc.mask     = 0xffffffffu;
+	wc.function = 3u;
+	const std::vector<DirectWait> waits = {{kVa + 4ull * wait_dw, 7u, true, false, wc}};
+	// The plan's kept writes: PA_SC_SHADER_CONTROL twice, an SH register, UCONFIG, NUM_INSTANCES.
+	const std::vector<DirectReg>   regs   = {{0, 0x310u, 0x5u}, {1, 0x216u, 0xffu}, {2, 0x242u, 4u}, {3, 0u, 2u}, {0, 0x310u, 0x6u}};
+	const std::vector<DirectSpan>  spans  = {{0u, seg1, kVa, 0u, 1u, 0u, 4u}, {static_cast<uint32_t>(stream.size()), seg2, kVa + 4ull * cut, 1u, 0u, 4u, 1u}};
+	const std::vector<DirectWrite> writes = {{kLabel, kLabel + 4u, kVa + 4ull * write_dw}};
+	auto has_ib2 = [](const std::vector<uint32_t>& ib, uint64_t va, uint32_t dwords) {
+		for (size_t k = 0; k + 3 < ib.size(); k++) {
+			if (ib[k] == 0xc0023f00u && ib[k + 1] == static_cast<uint32_t>(va) && ib[k + 2] == static_cast<uint32_t>(va >> 32u) &&
+			    ib[k + 3] == (dwords | (1u << 23u) | (3u << 28u))) {
+				return true;
+			}
+		}
+		return false;
+	};
+	auto shadowing = [&](Pm4Translator& t, TestOracle& o) {
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetCpShadow(kTestShadowVa, CpShadowMode::Load);
+		t.SetCpShadowWaitOff(true);
+	};
+	{
+		// A shadowing job: CP shadowing in load mode.
+		Pm4Translator t;
+		TestOracle    o;
+		shadowing(t, o);
+		t.SetDirectSpans(spans, writes, waits, regs);
+		auto r = t.Translate(stream);
+		Check(r.ok && r.direct_refused == DirectRefusal::None && r.stats.passthrough_spans == 3 && r.stats.passthrough_dw == seg1 + seg2 &&
+		          r.stats.passthrough_waits == 1,
+		      "passthrough: both spans called, the first cut at its wait");
+		Check(has_ib2(r.ib, kVa, wait_dw) && has_ib2(r.ib, kVa + 4ull * (wait_dw + 7u), seg1 - wait_dw - 7u) && has_ib2(r.ib, kVa + 4ull * cut, seg2),
+		      "passthrough: IB2s with CACHE_POLICY 3 at the spans, around the wait");
+		const auto pkts = Decode(r.ib);
+		Check(!SetsReg(pkts, IT_SET_CONTEXT_REG, 0x10u) && !SetsReg(pkts, IT_SET_CONTEXT_REG, 0x11u) && Count(pkts, IT_DRAW_INDEX_AUTO) == 0 &&
+		          Count(pkts, IT_WRITE_DATA) == 0,
+		      "passthrough: the spans' packets are not copied");
+		// The wait between the IB2s: as written, shadowing off around it.
+		size_t wait_at = r.ib.size();
+		for (size_t k = 0; k + 7 <= r.ib.size(); k++) {
+			if (std::equal(dcb.begin() + wait_dw, dcb.begin() + wait_dw + 7, r.ib.begin() + static_cast<std::ptrdiff_t>(k))) {
+				wait_at = k;
+			}
+		}
+		Check(wait_at >= 3 && wait_at < r.ib.size() && std::equal(kCpShadowWaitOff.begin(), kCpShadowWaitOff.end(), r.ib.begin() + static_cast<std::ptrdiff_t>(wait_at - 3)),
+		      "passthrough: the span's wait runs from the stream, shadowing off before it");
+		bool on_after = false;
+		for (size_t k = wait_at + 7; k + 3 <= r.ib.size() && !on_after; k++) {
+			on_after = std::equal(kCpShadowWaitOn.begin(), kCpShadowWaitOn.end(), r.ib.begin() + static_cast<std::ptrdiff_t>(k));
+		}
+		Check(on_after, "passthrough: shadowing on again after it");
+		const Packet* acq = FindFirst(pkts, IT_ACQUIRE_MEM);
+		Check(acq != nullptr && acq->body.size() == 7 && acq->body[1] == 0xffffffffu && acq->body[2] == 0x00ffffffu && acq->body[5] == 0xau,
+		      "passthrough: a global ACQUIRE_MEM before the spans");
+		bool irq = false, wake = false, wait = false;
+		for (const auto& seg: r.segments) {
+			for (const auto& p: seg.points) {
+				irq  = irq || (p.kind == TrackerPoint::Kind::Interrupt && p.ctx == 0x0800009cu);
+				wake = wake || (p.kind == TrackerPoint::Kind::Wake && p.addr == kLabel);
+			}
+			for (const auto& w: seg.gpu_waits) {
+				wait = wait || (w.addr == kLabel && w.ref == 1u && w.function == 3u);
+			}
+		}
+		Check(irq && wake && wait, "passthrough: the flip's interrupt point, a wake for the span's label write, the span's wait for a stop");
+		SetCpShadowValidation(kTestShadowVa);
+		Check(ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx), "passthrough: the IB passes the gfx packet check");
+		SetCpShadowValidation(0);
+		auto again = t.Translate(stream);
+		Check(again.ok && again.stats.passthrough_spans == 0, "passthrough: SetDirectSpans is for one buffer");
+	}
+	{
+		// KYTY_NATIVE_GPU_SPAN_POINTS=1: a label written in a span has its wake on a tracker store before the next span's
+		// call. Off, both writes' wakes share the store at the segment's end.
+		std::vector<uint32_t> two;
+		Append(two, IT_WRITE_DATA, {(5u << 8u) | (1u << 20u), static_cast<uint32_t>(kLabel), static_cast<uint32_t>(kLabel >> 32u), 1u}, false);
+		const uint32_t second = static_cast<uint32_t>(two.size());
+		Append(two, IT_WRITE_DATA, {(5u << 8u) | (1u << 20u), static_cast<uint32_t>(kLabel + 4u), static_cast<uint32_t>(kLabel >> 32u), 1u}, false);
+		const uint64_t                 va = reinterpret_cast<uint64_t>(two.data());
+		const std::vector<uint32_t>    nop = {0xc0001000u, 0u};
+		const std::vector<DirectSpan>  sp  = {{0u, second, va, 0u, 0u, 0u, 0u}, {0u, second, va + 4ull * second, 0u, 0u, 0u, 0u}};
+		const std::vector<DirectWrite> wr  = {{kLabel, kLabel + 4u, va}, {kLabel + 4u, kLabel + 8u, va + 4ull * second}};
+		const char* const              set = std::getenv("KYTY_NATIVE_GPU_SPAN_POINTS");
+		const uint32_t                 n   = set != nullptr ? static_cast<uint32_t>(std::atoi(set)) : 0u;
+		Pm4Translator                  t;
+		TestOracle                     o;
+		shadowing(t, o);
+		t.SetDirectSpans(sp, wr, {}, {});
+		auto r = t.Translate(nop);
+		Check(r.ok && r.stats.passthrough_spans == 2 && r.segments.size() == 1, "passthrough: span points: two spans in one segment");
+		if (r.ok && r.segments.size() == 1) {
+			std::vector<uint32_t> at;
+			for (const auto& p: r.segments[0].points) {
+				if (p.kind == TrackerPoint::Kind::Wake) {
+					at.push_back(p.dw);
+				}
+			}
+			size_t call2 = 0;
+			for (size_t k = 0; k + 3 < r.ib.size(); k++) {
+				call2 = r.ib[k] == 0xc0023f00u && r.ib[k + 1] == static_cast<uint32_t>(va + 4ull * second) ? k : call2;
+			}
+			Check(at.size() == 2 && call2 != 0 && (n == 1u ? at[0] < call2 && call2 < at[1] : at[0] == at[1] && call2 < at[0]),
+			      "passthrough: span points: where the wakes' stores go");
+			SetCpShadowValidation(kTestShadowVa);
+			Check(ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx), "passthrough: span points: the IB passes the gfx packet check");
+			SetCpShadowValidation(0);
+		}
+	}
+	{
+		// Without CP shadowing the next buffer's preamble SETs the copy: the kept writes reached it.
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetDirectSpans(spans, writes, waits, regs);
+		Check(t.Translate(stream).ok, "passthrough without shadowing");
+		std::vector<uint32_t> draw;
+		Append(draw, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+		const auto next = Decode(t.Translate(draw).ib);
+		bool prim = false, inst = true, shader_control = false, sh_reg = false;
+		for (const auto& p: next) {
+			prim = prim || ((p.op == IT_SET_UCONFIG_REG_INDEX || p.op == IT_SET_UCONFIG_REG) && p.body.size() >= 2 && (p.body[0] & 0xffffu) == 0x242u &&
+			                p.body[1] == 4u);
+			inst = inst && (p.op != IT_NUM_INSTANCES || p.body[0] == 2u);
+			if (p.op == IT_SET_CONTEXT_REG) {
+				for (size_t i = 1; i < p.body.size(); i++) {
+					shader_control = shader_control || (p.body[0] + i - 1 == 0x310u && (p.body[i] & ~4u) == (6u & ~4u));
+				}
+			}
+			if (p.op == IT_SET_SH_REG) {
+				for (size_t i = 1; i < p.body.size(); i++) {
+					sh_reg = sh_reg || (p.body[0] + i - 1 == 0x216u && p.body[i] == 0xffu);
+				}
+			}
+		}
+		Check(prim && inst && shader_control && sh_reg, "passthrough: the kept writes of the spans reach the copy and the next preamble");
+	}
+	{
+		// Writes in another order than the packets, one of them a block: each span takes its own, the block is one write
+		// with one wake at its first dword, a longer write that is no WRITE_DATA has none.
+		const std::vector<DirectWrite> blocks = {{0x202000800ull, 0x202000840ull, kVa + 4ull * cut, true},
+		                                         {0x202001000ull, 0x202002000ull, kVa + 4ull * cut},
+		                                         {kLabel, kLabel + 4u, kVa + 4ull * write_dw},
+		                                         {0x202000600ull, 0x202000604ull, kVa + 4ull * seg1}};
+		Pm4Translator t;
+		TestOracle    o;
+		shadowing(t, o);
+		t.SetDirectSpans(spans, blocks, waits, regs);
+		const auto            r = t.Translate(stream);
+		std::vector<uint64_t> wakes;
+		uint32_t              block_dw = 0;
+		for (const auto& seg: r.segments) {
+			for (const auto& p: seg.points) {
+				if (p.kind == TrackerPoint::Kind::Wake && p.addr != 0x202000400ull) {
+					wakes.push_back(p.addr);
+				}
+			}
+			for (const auto& w: seg.writes) {
+				block_dw += w.addr == 0x202000800ull ? w.span_dw : 0u;
+			}
+		}
+		Check(r.ok && wakes == std::vector<uint64_t> {kLabel, 0x202000800ull} && block_dw == 16u && r.stats.passthrough_writes == 2,
+		      "passthrough: a block of data is one write and one wake, whatever the writes' order");
+	}
+	{
+		// A wait on the span's own work stays inside the IB2.
+		Pm4Translator t;
+		TestOracle    o;
+		shadowing(t, o);
+		std::vector<DirectWait> in = waits;
+		in[0].cut                  = false;
+		t.SetDirectSpans(spans, writes, in, regs);
+		const auto r = t.Translate(stream);
+		Check(r.ok && r.stats.passthrough_spans == 2 && r.stats.passthrough_waits == 0 && r.stats.passthrough_waits_inline == 1 && has_ib2(r.ib, kVa, seg1),
+		      "passthrough: an inline wait leaves its span whole");
+	}
+	{
+		// A gate: a wait on a word the CPU writes, put in the stream as written, between two spans. The translator holds
+		// the rest on the CPU (Pm4Segment::held); the spans before it write GL2 back, the next span's call has GL2
+		// invalidated before it, and the held segment records that span with its hash.
+		alignas(8) static uint32_t gate_word[2] = {};
+		const uint64_t             kGate        = reinterpret_cast<uint64_t>(gate_word);
+		std::vector<uint32_t>      gated(stream);
+		Append(gated, 0x3Cu, {0x13u, static_cast<uint32_t>(kGate), static_cast<uint32_t>(kGate >> 32u), 1u, 0xffffffffu, 4u}, false);
+		const std::vector<DirectSpan> gspans = {{0u, seg1, kVa, 0u, 1u, 0u, 4u},
+		                                        {static_cast<uint32_t>(gated.size()), seg2, kVa + 4ull * cut, 1u, 0u, 4u, 1u}};
+		Pm4Translator t;
+		TestOracle    o;
+		shadowing(t, o);
+		t.SetDirectSpans(gspans, writes, waits, regs);
+		const auto        r    = t.Translate(gated);
+		const Pm4Segment* held = nullptr;
+		for (const auto& seg: r.segments) {
+			held = seg.held ? &seg : held;
+		}
+		Check(r.ok && r.stats.passthrough_gates == 1 && r.stats.passthrough_gate_spans == 1 && held != nullptr && held->wait.addr == kGate &&
+		          held->span_checks.size() == 1 && held->span_checks[0].va == kVa + 4ull * cut && held->span_checks[0].dw == seg2 &&
+		          held->span_checks[0].hash == Libs::Graphics::NativeGpu::SpanHash(dcb.data() + cut, seg2),
+		      "gate: the rest held on the CPU, its span checked again when the gate opens");
+		const auto pkts = Decode(r.ib);
+		size_t     wb = pkts.size(), inv = pkts.size(), ib2 = pkts.size();
+		for (size_t k = 0; k < pkts.size(); k++) {
+			if (pkts[k].op == IT_ACQUIRE_MEM && pkts[k].body.size() == 7 && pkts[k].body[6] == ((1u << 4u) | (1u << 15u))) {
+				wb = k;
+			}
+			if (pkts[k].op == IT_ACQUIRE_MEM && pkts[k].body.size() == 7 && wb < k && (pkts[k].body[6] & (1u << 14u)) != 0 && inv == pkts.size()) {
+				inv = k;
+			}
+			if (pkts[k].op == 0x3Fu && pkts[k].body[0] == static_cast<uint32_t>(kVa + 4ull * cut)) {
+				ib2 = k;
+			}
+		}
+		Check(wb < inv && inv < ib2 && ib2 < pkts.size(), "gate: GL2 written back before it, invalidated after it, before the span");
+	}
+	auto refused = [&](std::vector<DirectSpan> sp, std::vector<DirectWrite> wr, std::vector<DirectWait> wt, std::vector<DirectReg> rg,
+	                   DirectRefusal want, uint64_t unwritable, const char* what, bool display = false, bool after = false) {
+		Pm4Translator t;
+		TestOracle    o;
+		o.unwritable = unwritable;
+		t.SetNativeLabels(&o, kTrackerVa);
+		Start(t, {{0x10u, 1u}}, {}, {});
+		if (display) {
+			t.AddDisplayRange(0x200000000ull, 0x2000000ull);
+		}
+		if (after) {
+			wt[0].after = true;
+		}
+		t.SetDirectSpans(std::move(sp), std::move(wr), std::move(wt), std::move(rg));
+		auto r = t.Translate(stream);
+		Check(!r.ok && r.direct_refused == want, what);
+		// The refused walk changed nothing: the same buffer without spans translates as without the passthrough.
+		Pm4Translator u;
+		TestOracle    o2;
+		o2.unwritable = unwritable;
+		u.SetNativeLabels(&o2, kTrackerVa);
+		Start(u, {{0x10u, 1u}}, {}, {});
+		if (display) {
+			u.AddDisplayRange(0x200000000ull, 0x2000000ull);
+		}
+		Check(t.Translate(stream).ib == u.Translate(stream).ib, "a refused buffer leaves the translator as it was");
+	};
+	refused({{0u, 0u, kVa}}, {}, {}, {}, DirectRefusal::Span, 0, "an empty span");
+	refused({{0u, seg1, kVa}, {static_cast<uint32_t>(stream.size()) + 1u, seg2, kVa + 4ull * cut}}, {}, {}, {}, DirectRefusal::Span, 0,
+	        "a span past the stream");
+	refused({{0u, seg1, kVa, 0u, 1u}}, {}, {{kVa + 4ull * cut, 7u, true, false, wc}}, {}, DirectRefusal::Span, 0, "a wait outside its span");
+	refused(spans, writes, waits, regs, DirectRefusal::Unwritable, kLabel, "a span writing a label the GPU cannot write");
+	refused(spans, writes, waits, regs, DirectRefusal::AfterWait, 0, "a cut wait another ring releases (not ported)", false, true);
+	// CB_COLOR0_BASE in the display range, INFO with DCC_ENABLE.
+	refused({{0u, seg1, kVa, 0u, 0u, 0u, 2u}}, {}, {}, {{0, 0x318u, 0x2000000u}, {0, 0x31Cu, 0x10008824u}}, DirectRefusal::DisplayDcc, 0,
+	        "a span binding a video-out buffer with DCC", true);
+	{
+		// Spans on a compute ring: superkeka's ring IBs are not ported.
+		Pm4Translator t;
+		t.SetComputeRing(true);
+		std::vector<uint32_t> acb;
+		Append(acb, IT_NOP, {0u}, true);
+		t.SetDirectSpans({{0u, seg1, kVa}}, {}, {}, {});
+		const auto r = t.Translate(acb);
+		Check(!r.ok && r.direct_refused == DirectRefusal::Ring, "spans on a compute ring are refused");
+	}
+}
+
+// Stage 4.3 (G69): superkeka's direct session (SetDirectSession) in our translator. Off: the head LOADs UCONFIG from S
+// and turns shadowing on with UCONFIG; on: no UCONFIG LOAD, the enables without UCONFIG, UCONFIG SET from the copy,
+// the context and SH state LOADed whether or not the copy holds them, and a wait's wrap turns shadowing on again without
+// UCONFIG.
+void TestDirectSession() {
+	using Libs::Graphics::NativeGpu::kCpShadowEnables;
+	using Libs::Graphics::NativeGpu::kCpShadowEnablesDirect;
+	using Libs::Graphics::NativeGpu::kCpShadowWaitOnDirect;
+	constexpr uint32_t kLoadUconfig = 0x5Eu, kLoadContext = 0x61u;
+	auto head = [&](bool direct, uint32_t* load_ctx_regs) {
+		Pm4Translator t;
+		TestOracle    o;
+		o.plan = LabelOracle::Plan::Native;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetCpShadow(kTestShadowVa, CpShadowMode::Load);
+		t.SetCpShadowWaitOff(true);
+		t.SetDirectSession(direct);
+		Start(t, {{0x10u, 1u}}, {}, {});
+		std::vector<uint32_t> draw;
+		Append(draw, IT_SET_UCONFIG_REG_INDEX, {0x242u | (1u << 28u), 4u}, false);
+		Append(draw, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+		alignas(8) static uint32_t word[2] = {1u, 0u};
+		const uint64_t             w       = reinterpret_cast<uint64_t>(word);
+		Append(draw, 0x3Cu, {0x13u, static_cast<uint32_t>(w), static_cast<uint32_t>(w >> 32u), 1u, 0xffffffffu, 4u}, false);
+		t.Translate(draw); // the UCONFIG write reaches the copy
+		std::vector<uint32_t> next;
+		Append(next, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+		Append(next, 0x3Cu, {0x13u, static_cast<uint32_t>(w), static_cast<uint32_t>(w >> 32u), 1u, 0xffffffffu, 4u}, false);
+		t.ForceCpShadowLoad();
+		auto r = t.Translate(next);
+		if (load_ctx_regs != nullptr) {
+			*load_ctx_regs = 0;
+			for (const auto& p: Decode(r.ib)) {
+				if (p.op == kLoadContext) {
+					for (size_t i = 2; i + 1 < p.body.size(); i += 2) {
+						*load_ctx_regs += p.body[i + 1];
+					}
+				}
+			}
+		}
+		return r;
+	};
+	uint32_t   off_regs = 0, on_regs = 0;
+	const auto off      = head(false, &off_regs);
+	const auto on       = head(true, &on_regs);
+	const auto po = Decode(off.ib), pn = Decode(on.ib);
+	auto enables = [](const std::vector<Packet>& pk, uint32_t want) {
+		bool any = false;
+		for (const auto& p: pk) {
+			if (p.op == IT_CONTEXT_CONTROL && p.body.size() == 2 && p.body[1] == want) {
+				any = true;
+			}
+		}
+		return any;
+	};
+	Check(off.ok && Count(po, kLoadUconfig) == 1 && enables(po, kCpShadowEnables) && !enables(po, kCpShadowEnablesDirect),
+	      "direct session off: the head LOADs UCONFIG and turns shadowing on with it");
+	Check(on.ok && Count(pn, kLoadUconfig) == 0 && enables(pn, kCpShadowEnablesDirect) && !enables(pn, kCpShadowEnables),
+	      "direct session: no UCONFIG LOAD, the enables without UCONFIG");
+	bool prim = false;
+	for (const auto& p: pn) {
+		prim = prim || ((p.op == IT_SET_UCONFIG_REG_INDEX || p.op == IT_SET_UCONFIG_REG) && p.body.size() >= 2 && (p.body[0] & 0xffffu) == 0x242u &&
+		                p.body[1] == 4u);
+	}
+	Check(prim, "direct session: UCONFIG SET in the head from the copy");
+	Check(on_regs > off_regs, "direct session: the head LOADs the context state the copy does not hold");
+	bool wait_on = false;
+	for (size_t k = 0; k + 3 <= on.ib.size() && !wait_on; k++) {
+		wait_on = std::equal(kCpShadowWaitOnDirect.begin(), kCpShadowWaitOnDirect.end(), on.ib.begin() + static_cast<std::ptrdiff_t>(k));
+	}
+	Check(wait_on, "direct session: a wait's wrap turns shadowing on again without UCONFIG");
+	SetCpShadowValidation(kTestShadowVa);
+	Check(ValidateNativeIb(on.ib, false, nullptr, NativeIbKind::Gfx), "direct session: the IB passes the gfx packet check");
+	SetCpShadowValidation(0);
+}
+
 int main() {
 	if (std::getenv("S8_TEST_CAPTURE")) {
 		Pm4Translator t; TestOracle o;
@@ -8268,10 +8993,18 @@ int main() {
 
 	// The cases count the packets a DCB turns into; the preamble's start values (PIXEL_PIPE_STAT_CONTROL,
 	// the CP draw state) are board settings with their own switches, left out here.
+	// The cases here are of the translator with each native-path part as its own switch says (the refusals of a part that
+	// is off among them), so the master switch, on by default, is off for them.
+	setenv("KYTY_NATIVE_PATH", "0", 0);
 	setenv("KYTY_NATIVE_GPU_PIXEL_PIPE_STAT", "0", 0);
 	// The cases check the translator's forms with the strict packet check; TestValidateBlacklist the default one.
 	Libs::Graphics::NativeGpu::SetNativeIbValidation(true);
 	setenv("KYTY_NATIVE_GPU_CP_STATE", "0", 0);
+	setenv("KYTY_NATIVE_GPU_CHAIN_WAIT_MS", "2000", 0); // opt-in in the emulator (PPSA34056's title defaults); the test covers the wait
+	setenv("KYTY_NATIVE_GPU_TESS_FLUSH", "1", 0); // opt-in in the emulator; the test covers the flush
+	// One case holds a REWIND that never becomes valid, in each of the eight rounds: not the emulator's 10 s each time. No
+	// other case waits for a thread here, so a busy machine cannot run into it.
+	setenv("KYTY_NATIVE_GPU_REWIND_WAIT_MS", "50", 1);
 	TestTranslateFastSame();
 	// Every case eight times: KYTY_NATIVE_GPU_TRANSLATE_FAST, _SPLIT and _REGISTER_ONCE off (the default), then in each
 	// other combination.
@@ -8290,6 +9023,7 @@ int main() {
 
 void RunAllCases() {
 	TestNopsOnly();
+	TestPssrNop();
 	TestContextShadowAcrossDcbs();
 	TestShaderDetection();
 	TestIndirectContextExpansion();
@@ -8300,6 +9034,7 @@ void RunAllCases() {
 	TestUconfigWhitelist();
 	TestUconfigProbed();
 	TestIndirectTablesVerbatim();
+	TestIndirectUconfigResetTableAsWritten();
 	TestAgcTagsVerbatim();
 	TestUconfigIndexPassthrough();
 	TestUconfigIndexedRegisters();
@@ -8366,6 +9101,7 @@ void RunAllCases() {
 	TestSplitIbAtPackets();
 	TestExitGuards();
 	TestFlattenIndirectBuffers();
+	TestNextUnsetChainLabel();
 	TestLodBankScan();
 	TestLodUsageReport();
 	TestLodStatsHandoff();
@@ -8383,6 +9119,7 @@ void RunAllCases() {
 	TestCpShadowResume();
 	TestCpShadowClearState();
 	TestCpShadowComputeRing();
+	TestTessellationRingFlush();
 	TestGraphicsRestoreRuns();
 	TestComputeRestoreRuns();
 	TestCpShadowClasses();
@@ -8411,6 +9148,8 @@ void RunAllCases() {
 	TestCondExecMec();
 	TestFlattenCondExecCount();
 	TestCopyDataForms();
+	TestCondWrite();
+	TestReadMemoryWaits();
 	TestRegisterForms();
 	TestAtomicOpTable();
 	TestMemSemaphoreForms();
@@ -8420,4 +9159,6 @@ void RunAllCases() {
 	TestSplitDcbChunks();
 	TestBeforeRewindWaitHook();
 	TestCpShadowSlicedStream();
+	TestPassthroughSpans();
+	TestDirectSession();
 }

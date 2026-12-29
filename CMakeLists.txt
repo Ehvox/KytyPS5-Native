@@ -36,13 +36,8 @@ if(CMAKE_SYSTEM_NAME MATCHES ".*Linux")
 	set(LINUX TRUE)
 endif()
 
-if (NOT (WIN32 OR LINUX OR APPLE))
-    message(FATAL_ERROR "only Windows, Linux, and macOS builds are supported")
-endif()
-
-if(WIN32)
-	# Prevent Windows headers from defining min/max macros in all targets.
-	add_compile_definitions(NOMINMAX)
+if (NOT LINUX)
+    message(FATAL_ERROR "only Linux builds are supported")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -90,33 +85,15 @@ else()
 	set(KYTY_BUILD KYTY_BUILD_RELEASE)
 endif()
 
-if(LINUX OR APPLE)
-	# macOS rides the POSIX/Linux code paths until it gets a dedicated platform
-	set(KYTY_PLATFORM KYTY_PLATFORM_LINUX)
-else()
-	set(KYTY_PLATFORM KYTY_PLATFORM_WINDOWS)
-endif()
+set(KYTY_PLATFORM KYTY_PLATFORM_LINUX)
 
 set(CLANG FALSE)
 set(GCC FALSE)
-set(KYTY_CLANG_CL FALSE)
-get_filename_component(KYTY_CXX_COMPILER_NAME "${CMAKE_CXX_COMPILER}" NAME_WE)
-string(TOLOWER "${KYTY_CXX_COMPILER_NAME}" KYTY_CXX_COMPILER_NAME)
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 	set(CLANG TRUE)
 	set(KYTY_COMPILER CLANG)
-	if(WIN32 AND KYTY_CXX_COMPILER_NAME STREQUAL "clang-cl")
-		set(KYTY_CLANG_CL TRUE)
-		set(KYTY_LINKER LLD_LINK)
-	elseif(APPLE)
-		set(KYTY_LINKER LD64) # Apple's default linker; lld flags don't apply
-	else()
-		set(KYTY_LINKER LLD)
-	endif()
-	if ((CMAKE_AR MATCHES "llvm") AND (CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12.0.0) AND (CMAKE_CXX_COMPILER MATCHES "winlibs"))
-		string(REPLACE "llvm-ar.exe" "ar.exe" CMAKE_AR ${CMAKE_AR}) # llvm-ar.exe 11.0.0 from winlibs is broken
-	endif()
+	set(KYTY_LINKER LLD)
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 	set(GCC TRUE)
 	set(KYTY_COMPILER GCC)
@@ -132,10 +109,6 @@ string(TOLOWER ${KYTY_LINKER} KYTY_LINKER_ID)
 
 if (CLANG AND (KYTY_LINKER STREQUAL LLD))
 	set(KYTY_LD_OPTIONS "-fuse-ld=lld")
-endif()
-
-if (KYTY_LINKER STREQUAL LD AND NOT LINUX)
-	set(KYTY_LD_OPTIONS "-Wl,--image-base=0x100000000000")
 endif()
 
 project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.3.0)
@@ -198,6 +171,49 @@ option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 
 config_compiler_and_linker()
 
+# PS5 PKG/FPKG direct reader (src/common/pkgArchive.cpp): headerless PFS/NAPS Kraken blocks are decoded by the MIT
+# oozextract decoder, wrapped by 3rdparty/kyty_kraken/wrapper. Building it needs cargo; without cargo the
+# reader is disabled and the build continues without .pkg/.fpkg support.
+option(KYTY_ENABLE_PKG "Read PS5 debug/fake packages (.pkg/.fpkg) directly (requires cargo)" ON)
+set(KYTY_PKG_ENABLED FALSE)
+set(KYTY_KRAKEN_SOURCE_DIR "${KYTY_THIRD_PARTY_DIR}/kyty_kraken")
+if(KYTY_ENABLE_PKG)
+	find_program(KYTY_CARGO_EXECUTABLE NAMES cargo HINTS "$ENV{HOME}/.cargo/bin" "$ENV{CARGO_HOME}/bin")
+	if(KYTY_CARGO_EXECUTABLE)
+		set(KYTY_KRAKEN_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/kyty_kraken")
+		set(KYTY_KRAKEN_LIB "${KYTY_KRAKEN_TARGET_DIR}/release/libkyty_kraken.a")
+		file(GLOB_RECURSE KYTY_KRAKEN_SOURCES CONFIGURE_DEPENDS
+			"${KYTY_KRAKEN_SOURCE_DIR}/oozextract/src/*.rs"
+			"${KYTY_KRAKEN_SOURCE_DIR}/wrapper/src/*.rs"
+		)
+		add_custom_command(
+			OUTPUT "${KYTY_KRAKEN_LIB}"
+			COMMAND "${CMAKE_COMMAND}" -E make_directory "${KYTY_KRAKEN_TARGET_DIR}"
+			COMMAND "${KYTY_CARGO_EXECUTABLE}" build --release
+				--manifest-path "${KYTY_KRAKEN_SOURCE_DIR}/wrapper/Cargo.toml"
+				--target-dir "${KYTY_KRAKEN_TARGET_DIR}"
+			COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+				"${KYTY_KRAKEN_TARGET_DIR}/release/libkyty_kraken.a" "${KYTY_KRAKEN_LIB}.tmp"
+			COMMAND "${CMAKE_COMMAND}" -E rename "${KYTY_KRAKEN_LIB}.tmp" "${KYTY_KRAKEN_LIB}"
+			DEPENDS ${KYTY_KRAKEN_SOURCES}
+			COMMENT "Building kyty_kraken (oozextract)"
+			VERBATIM
+		)
+		add_custom_target(kyty_kraken_build DEPENDS "${KYTY_KRAKEN_LIB}")
+		add_library(kyty_kraken_lib STATIC IMPORTED GLOBAL)
+		set_target_properties(kyty_kraken_lib PROPERTIES IMPORTED_LOCATION "${KYTY_KRAKEN_LIB}")
+		add_dependencies(kyty_kraken_lib kyty_kraken_build)
+		if(LINUX)
+			find_package(Threads REQUIRED)
+			target_link_libraries(kyty_kraken_lib INTERFACE ${CMAKE_DL_LIBS} Threads::Threads m)
+		endif()
+		set(KYTY_PKG_ENABLED TRUE)
+		message(STATUS "PS5 PKG reader: enabled (cargo: ${KYTY_CARGO_EXECUTABLE})")
+	else()
+		message(WARNING "KYTY_ENABLE_PKG is ON but cargo was not found; building without .pkg/.fpkg support")
+	endif()
+endif()
+
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
 add_subdirectory("${KYTY_SOURCE_DIR}/common" "${CMAKE_CURRENT_BINARY_DIR}/common")
 
@@ -212,6 +228,12 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/native_gpu/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/native_gpu/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/picture/*/*.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/adapters/*/*.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/*/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/picture/framegen/*/*.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/framegen/*/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/picture/adapters/*/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/*.cpp"
@@ -220,29 +242,8 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/shader/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/translate/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/translate/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/backend/spirv/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/backend/spirv/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/*.inc"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/*.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/*.h"
 	"${KYTY_SOURCE_DIR}/graphics/presentation/window/*.cpp"
@@ -252,6 +253,13 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/loader/*.cpp"
 	"${KYTY_SOURCE_DIR}/loader/*.h"
 )
+# What nativeUpscaler.h offers is in graphics/picture/run/ and nativeUpscaler.cpp with the upscaler, in nativeUpscalerOff.cpp for a build without it. This list is one without
+# (the tests that link the whole emulator use it as it is); kyty_emulator changes the one for the other, see KYTY_NATIVE_UPSCALER.
+list(FILTER kyty_emulator_src EXCLUDE REGEX "/graphics/picture/run/[^/]*\\.cpp$")
+# So it is with the frame generator that is built with the FidelityFX SDK, but for the memory it needs, which framegen/memoryNeed.cpp asks of each.
+list(FILTER kyty_emulator_src EXCLUDE REGEX "/graphics/picture/framegen/fsr3/[^/]*\\.(cpp|h)$")
+list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/memoryNeed.cpp")
+list(REMOVE_ITEM kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeUpscaler.cpp")
 
 find_program(KYTY_GLSLANG_VALIDATOR NAMES glslangValidator glslang REQUIRED)
 set(gpu_tiler_shader_dir "${KYTY_SOURCE_DIR}/graphics/host_gpu/shaders")
@@ -266,10 +274,7 @@ set(gpu_tiler_shader_names
 	prt_3d
 	render_target
 	depth
-	promote_d16
-	demote_d16
 	color_transform
-	color_clear
 )
 file(GLOB gpu_tiler_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/gpu_tiler_*.inc")
 foreach(shader_name IN LISTS gpu_tiler_shader_names)
@@ -290,21 +295,6 @@ foreach(shader_name IN LISTS gpu_tiler_shader_names)
 	list(APPEND gpu_tiler_shader_headers "${shader_header}")
 endforeach()
 
-set(fault_buffer_shader_source "${gpu_tiler_shader_dir}/fault_buffer_process.comp")
-set(fault_buffer_shader_spv "${gpu_tiler_generated_dir}/fault_buffer_process.spv")
-set(fault_buffer_shader_header "${gpu_tiler_generated_dir}/fault_buffer_process_spv.h")
-add_custom_command(
-	OUTPUT "${fault_buffer_shader_header}"
-	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
-	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
-	        -DCACHING_PAGEBITS=14 -DMAX_PAGE_FAULTS=1024
-	        -o "${fault_buffer_shader_spv}" "${fault_buffer_shader_source}"
-	COMMAND ${CMAKE_COMMAND} -DINPUT=${fault_buffer_shader_spv} -DOUTPUT=${fault_buffer_shader_header}
-	        -DSYMBOL=FAULT_BUFFER_PROCESS_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
-	DEPENDS "${fault_buffer_shader_source}"
-	VERBATIM
-)
-list(APPEND kyty_emulator_src "${fault_buffer_shader_header}")
 list(APPEND kyty_emulator_src ${gpu_tiler_shader_headers})
 
 set(gpu_blit_generated_dir "${PROJECT_BINARY_DIR}/gpu_blit_shaders")
@@ -326,15 +316,10 @@ function(add_gpu_blit_shader shader_name shader_file)
 	set(gpu_blit_shader_headers ${gpu_blit_shader_headers} "${shader_header}" PARENT_SCOPE)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
-add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_postfx gpu_postfx.frag) # post-processing of the final frame (presentation/postFx.h)
-add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
-add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
-add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
-add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
 
 list(APPEND kyty_emulator_src
@@ -343,11 +328,7 @@ list(APPEND kyty_emulator_src
 )
 list(REMOVE_DUPLICATES kyty_emulator_src)
 
-if (KYTY_CLANG_CL)
-	set_source_files_properties(${kyty_emulator_src} PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack -Wno-deprecated-declarations -D_TIMESPEC_DEFINED")
-endif()
-
-set(kyty_emulator_link_libraries common Vulkan::Headers spirv-tools-opt spirv-tools SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
+set(kyty_emulator_link_libraries common Vulkan::Headers SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
 
 # Linux system libraries.
 if(LINUX)
@@ -358,66 +339,42 @@ endif()
 set(inc_headers
 	${KYTY_SOURCE_DIR}
 	${KYTY_THIRD_PARTY_DIR}/VulkanMemoryAllocator/include
-	${KYTY_THIRD_PARTY_DIR}/SPIRV-Tools/include
-	${KYTY_THIRD_PARTY_DIR}/SPIRV-Headers/include
 	${KYTY_THIRD_PARTY_DIR}/fmt/include
 	${KYTY_THIRD_PARTY_DIR}/xxHash
-	${KYTY_THIRD_PARTY_DIR}/cpuinfo/include
 	${KYTY_THIRD_PARTY_DIR}/renderdoc
 	${KYTY_THIRD_PARTY_DIR}/stb
-	${KYTY_THIRD_PARTY_DIR}/ffx-api
+	${KYTY_THIRD_PARTY_DIR}
 )
-
-if (KYTY_CLANG_CL)
-	list(APPEND kyty_emulator_link_libraries winpthread)
-	list(APPEND inc_headers
-		${KYTY_THIRD_PARTY_DIR}/winpthread/include
-	)
-endif()
 
 list(APPEND check_headers
 	${KYTY_SOURCE_DIR}
 )
 
 function(add_kyty_full_emulator_test target source)
-	add_executable(${target} EXCLUDE_FROM_ALL ${source} ${kyty_emulator_src})
+	# The emulator's sources are compiled once for all of these tests (object library kyty_emulator_test_objs), not
+	# once per test: 14 tests each compiled all ~270 files, about 15,500 CPU-seconds of a full test build against
+	# 1,050 for the emulator itself. The tests' compile flags for those files differed only in unused include
+	# directories. A test that needs its own compile definitions inside the emulator's sources passes OWN_OBJECTS and
+	# compiles them itself.
+	if ("OWN_OBJECTS" IN_LIST ARGN)
+		add_executable(${target} EXCLUDE_FROM_ALL ${source} ${kyty_emulator_src})
+	else()
+		if (NOT TARGET kyty_emulator_test_objs)
+			add_library(kyty_emulator_test_objs OBJECT EXCLUDE_FROM_ALL ${kyty_emulator_src})
+			target_link_libraries(kyty_emulator_test_objs ${kyty_emulator_link_libraries})
+			target_include_directories(kyty_emulator_test_objs PRIVATE ${inc_headers})
+		endif()
+		add_executable(${target} EXCLUDE_FROM_ALL ${source} $<TARGET_OBJECTS:kyty_emulator_test_objs>)
+	endif()
 	target_link_libraries(${target} ${kyty_emulator_link_libraries})
 	target_include_directories(${target} PRIVATE ${inc_headers})
-	if (WIN32)
-		target_link_libraries(${target} iphlpapi dxgi)
-	endif()
-	if (KYTY_CLANG_CL)
-		target_link_libraries(${target} onecore)
-		add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" $<TARGET_FILE_DIR:${target}>/libwinpthread-1.dll)
-	endif()
-	# The macOS x86_64 guest address space needs its .zerofill segments anchored
-	# by linker flags, or the kernel kills the binary on load (posix_spawn EIO).
-	configure_macos_guest_address_space(${target})
 endfunction()
-
-function(configure_macos_guest_address_space target)
-	if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
-			(NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")))
-		target_sources(${target} PRIVATE "${KYTY_SOURCE_DIR}/kernel/macosGuestAddressSpace.cpp")
-		target_compile_definitions(${target} PRIVATE KYTY_LINKED_GUEST_ADDRESS_SPACE=1)
-		target_link_options(${target} PRIVATE
-			-Wl,-ld_classic,-no_pie,-no_fixup_chains,-no_huge,-pagezero_size,0x40000,-segaddr,SYSTEM_MANAGED,0x40000,-segaddr,SYSTEM_RESERVED,0x7ffffc000,-segaddr,USER_AREA,0x7000000000,-image_base,0x700000000000)
-	endif()
-endfunction()
-
-add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
-
-add_executable(scalar_provenance_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ScalarProvenanceTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ReadLaneElimination.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
-)
-target_link_libraries(scalar_provenance_tests fmt::fmt xbyak::xbyak)
-target_include_directories(scalar_provenance_tests PRIVATE ${inc_headers})
 
 add_executable(build_flags_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/BuildFlagsTests.cpp")
+
+# KYTY_LONG_WAITS and the W watch's wait table: nothing when off, the same lines and entries when on.
+add_executable(long_wait_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LongWaitTests.cpp")
+target_include_directories(long_wait_tests PRIVATE ${inc_headers})
 
 # The physical-memory plan: the console split, the Trinity bonus and KYTY_DIRECT_MEMORY_MB.
 add_executable(memory_budget_tests EXCLUDE_FROM_ALL
@@ -425,17 +382,20 @@ add_executable(memory_budget_tests EXCLUDE_FROM_ALL
 target_link_libraries(memory_budget_tests kyty_test_gtest)
 target_include_directories(memory_budget_tests PRIVATE ${inc_headers})
 
+# KYTY_SYSPARAM_HOST: the console's date/time settings from the host's locale and zone.
+add_executable(system_params_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SystemParamsTests.cpp")
+target_link_libraries(system_params_tests kyty_test_gtest)
+target_include_directories(system_params_tests PRIVATE ${inc_headers})
+
+# Kyty's child processes start without its open files, the GPU among them (common/childLauncher.h). Real processes, no GPU.
+add_executable(child_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ChildLauncherTests.cpp")
+target_link_libraries(child_launcher_tests common kyty_test_gtest)
+target_include_directories(child_launcher_tests PRIVATE ${inc_headers})
+
 # KYTY_MALLOC_MMAP_THRESHOLD parsing.
 add_executable(malloc_tuning_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MallocTuningTests.cpp")
 target_link_libraries(malloc_tuning_tests kyty_test_gtest)
 target_include_directories(malloc_tuning_tests PRIVATE ${inc_headers})
-
-add_executable(page_manager_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/PageManagerTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
-)
-target_link_libraries(page_manager_tests common)
-target_include_directories(page_manager_tests PRIVATE ${inc_headers})
 
 add_executable(archive_file_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ArchiveFileTests.cpp"
@@ -443,11 +403,28 @@ add_executable(archive_file_tests EXCLUDE_FROM_ALL
 target_link_libraries(archive_file_tests common ZArchive::zarchive)
 target_include_directories(archive_file_tests PRIVATE ${inc_headers})
 
+if(KYTY_PKG_ENABLED)
+	add_executable(pkg_archive_tests EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/PkgArchiveTests.cpp"
+	)
+	target_link_libraries(pkg_archive_tests common kyty_kraken_lib kyty_test_gtest)
+	target_include_directories(pkg_archive_tests PRIVATE ${inc_headers})
+endif()
+
 add_executable(direct_read_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DirectReadTests.cpp"
 )
 target_link_libraries(direct_read_tests common)
 target_include_directories(direct_read_tests PRIVATE ${inc_headers})
+
+add_executable(notice_screen_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NoticeScreenTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/noticeScreen.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/qrCode.cpp"
+)
+target_link_libraries(notice_screen_tests SDL3::SDL3-static)
+target_include_directories(notice_screen_tests PRIVATE ${inc_headers})
+target_compile_definitions(notice_screen_tests PRIVATE KYTY_ASSETS="${CMAKE_CURRENT_SOURCE_DIR}/assets")
 
 add_executable(trophy_system_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/TrophySystemTests.cpp"
@@ -489,25 +466,61 @@ add_executable(bit_array_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(bit_array_tests PRIVATE ${inc_headers})
 
-add_executable(lru_cache_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/LruCacheTests.cpp"
+add_executable(rpf9_archive_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/Rpf9ArchiveTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/rpf9Archive.cpp"
 )
-target_include_directories(lru_cache_tests PRIVATE ${inc_headers})
+target_include_directories(rpf9_archive_tests PRIVATE ${inc_headers})
+
+add_executable(gfx_abc_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GfxAbcTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxAbc.cpp"
+)
+target_include_directories(gfx_abc_tests PRIVATE ${inc_headers})
+
+add_executable(gfx_movie_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GfxMovieTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxMovie.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxSvg.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxAbc.cpp"
+)
+target_include_directories(gfx_movie_tests PRIVATE ${inc_headers})
+
+add_executable(pad_glyphs_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PadGlyphsTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/padGlyphs.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxMovie.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxSvg.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gfxAbc.cpp"
+	"${KYTY_SOURCE_DIR}/loader/rpf9Archive.cpp"
+)
+target_include_directories(pad_glyphs_tests PRIVATE ${inc_headers})
 
 add_executable(game_restart_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/GameRestartTests.cpp"
 )
 target_include_directories(game_restart_tests PRIVATE ${inc_headers})
 
+add_executable(headset_picture_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HeadsetPictureTests.cpp")
+target_link_libraries(headset_picture_tests common fmt::fmt Vulkan::Headers)
+target_include_directories(headset_picture_tests PRIVATE ${inc_headers})
+
+add_executable(overlay_code_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/OverlayCodeTests.cpp")
+target_include_directories(overlay_code_tests PRIVATE ${inc_headers})
+
+add_executable(headset_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HeadsetOverlayTests.cpp")
+target_link_libraries(headset_overlay_tests common fmt::fmt Vulkan::Headers Threads::Threads)
+target_include_directories(headset_overlay_tests PRIVATE ${inc_headers})
+
+add_executable(headset_link_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HeadsetLinkTests.cpp")
+target_link_libraries(headset_link_tests common fmt::fmt Vulkan::Headers Threads::Threads)
+target_include_directories(headset_link_tests PRIVATE ${inc_headers})
+
 add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/VideoOutVrrTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/displayVblank.cpp"
 )
 target_include_directories(video_out_vrr_tests PRIVATE ${inc_headers})
-
-add_executable(slot_vector_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/SlotVectorTests.cpp"
-)
-target_include_directories(slot_vector_tests PRIVATE ${inc_headers})
 
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
@@ -518,41 +531,6 @@ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/libs/imeDialog.cpp"
 )
 target_include_directories(ime_dialog_tests PRIVATE ${inc_headers})
-
-add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/memoryTracker.cpp"
-)
-target_link_libraries(memory_tracker_tests fmt::fmt common)
-target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
-
-add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/shaderVertexMetadata.cpp"
-)
-target_include_directories(shader_vertex_metadata_tests PRIVATE ${inc_headers})
-
-add_executable(resource_materialization_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ResourceMaterializationTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
-)
-target_link_libraries(resource_materialization_tests fmt::fmt xbyak::xbyak)
-target_include_directories(resource_materialization_tests PRIVATE ${inc_headers})
-
-add_executable(resource_tracking_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ResourceTrackingTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp"
-)
-target_link_libraries(resource_tracking_tests fmt::fmt xbyak::xbyak)
-target_include_directories(resource_tracking_tests PRIVATE ${inc_headers})
 
 add_executable(audio_out2_port_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AudioOut2PortTests.cpp"
@@ -609,22 +587,76 @@ target_link_libraries(pad_haptics_tests common fmt::fmt SDL3::SDL3-static opus)
 target_include_directories(pad_haptics_tests PRIVATE ${inc_headers})
 
 # The Home menu's and Decky's Render resolution choice (loader/renderResolution.h, header only).
-add_executable(render_resolution_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RenderResolutionTests.cpp")
+add_executable(render_resolution_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RenderResolutionTests.cpp" src/loader/renderModeTable.cpp)
+target_link_libraries(render_resolution_tests nlohmann_json::nlohmann_json)
 target_include_directories(render_resolution_tests PRIVATE ${inc_headers})
+target_compile_definitions(render_resolution_tests PRIVATE KYTY_TITLE_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/beta/title-profiles")
+# The image options (graphics/picture/control), without the emulator: one block a title, and a file of tests a module.
+set(kyty_image_options_src
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/fallbackStore.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/fallbacks.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/frameRateCap.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/imageOptions.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/makoVariant.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/menuFile.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/optionCosts.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/optionRoom.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/optionRows.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/optionValues.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/planFile.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/stagedRows.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/control/statusLine.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/picture/titles/renderSize.cpp"
+)
+add_executable(image_pipeline_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ImagePipelineTests.cpp" ${kyty_image_options_src})
+target_link_libraries(image_pipeline_tests nlohmann_json::nlohmann_json)
+target_include_directories(image_pipeline_tests PRIVATE ${inc_headers})
+target_compile_definitions(image_pipeline_tests PRIVATE KYTY_IMAGE_OPTIONS_JSON="${CMAKE_CURRENT_SOURCE_DIR}/beta/image-options.json"
+	KYTY_TITLE_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/beta/title-profiles")
+file(GLOB picture_control_tests_src CONFIGURE_DEPENDS "${KYTY_TESTS_DIR}/picture/control/*.cpp")
+add_executable(picture_control_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/picture/main.cpp" ${picture_control_tests_src} ${kyty_image_options_src})
+target_include_directories(picture_control_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
 
 add_executable(controller_settings_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ControllerSettingsTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/padVr.cpp"
 )
 target_link_libraries(controller_settings_tests common fmt::fmt SDL3::SDL3-static nlohmann_json::nlohmann_json)
 target_include_directories(controller_settings_tests PRIVATE ${inc_headers})
 
-# The same tests' controller with KYTY_PAD_FOLLOW=input (player 1 follows the controller in use).
-add_executable(pad_follow_tests EXCLUDE_FROM_ALL
+# KYTY_HDR_*_NITS limits and the PQ code conversion.
+add_executable(menu_user_name_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuUserNameTests.cpp")
+target_link_libraries(menu_user_name_tests kyty_test_gtest)
+target_include_directories(menu_user_name_tests PRIVATE ${inc_headers})
+
+add_executable(menu_every_game_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuEveryGameTests.cpp")
+target_link_libraries(menu_every_game_tests kyty_test_gtest)
+target_include_directories(menu_every_game_tests PRIVATE ${inc_headers})
+
+add_executable(menu_language_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuLanguageTests.cpp")
+target_link_libraries(menu_language_tests kyty_test_gtest)
+target_include_directories(menu_language_tests PRIVATE ${inc_headers})
+
+add_executable(menu_vr_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuVrTests.cpp")
+target_link_libraries(menu_vr_tests kyty_test_gtest)
+target_include_directories(menu_vr_tests PRIVATE ${inc_headers})
+
+add_executable(hdr_calibration_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HdrCalibrationTests.cpp")
+target_link_libraries(hdr_calibration_tests kyty_test_gtest)
+target_include_directories(hdr_calibration_tests PRIVATE ${inc_headers})
+
+add_executable(pad_shaping_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadShapingTests.cpp")
+target_link_libraries(pad_shaping_tests kyty_test_gtest)
+target_include_directories(pad_shaping_tests PRIVATE ${inc_headers})
+
+# controller_settings_tests' file again, without KYTY_PAD_PLAYERS=all: a second controller joins.
+add_executable(pad_players_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ControllerSettingsTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/padVr.cpp"
 )
-target_compile_definitions(pad_follow_tests PRIVATE KYTY_PAD_FOLLOW_TESTS)
-target_link_libraries(pad_follow_tests common fmt::fmt SDL3::SDL3-static nlohmann_json::nlohmann_json)
-target_include_directories(pad_follow_tests PRIVATE ${inc_headers})
+target_compile_definitions(pad_players_tests PRIVATE KYTY_PAD_PLAYERS_TESTS)
+target_link_libraries(pad_players_tests common fmt::fmt SDL3::SDL3-static nlohmann_json::nlohmann_json)
+target_include_directories(pad_players_tests PRIVATE ${inc_headers})
 
 add_executable(host_input_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostInputTests.cpp")
 target_link_libraries(host_input_tests common fmt::fmt SDL3::SDL3-static nlohmann_json::nlohmann_json)
@@ -654,11 +686,6 @@ add_executable(jpeg_enc_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/JpegEncTests.c
 target_link_libraries(jpeg_enc_tests common fmt::fmt)
 target_include_directories(jpeg_enc_tests PRIVATE ${inc_headers})
 
-add_executable(occlusion_queries_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/OcclusionQueriesTests.cpp")
-target_link_libraries(occlusion_queries_tests common fmt::fmt Vulkan::Headers)
-target_include_directories(occlusion_queries_tests PRIVATE ${inc_headers})
-
 add_executable(ces_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CesTests.cpp")
 target_link_libraries(ces_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(ces_tests PRIVATE ${inc_headers})
@@ -666,9 +693,38 @@ target_include_directories(ces_tests PRIVATE ${inc_headers})
 add_executable(save_data_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataDialogTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/dialog.cpp"
+	"${KYTY_SOURCE_DIR}/libs/saveDataDialog.cpp"
 )
 target_link_libraries(save_data_dialog_tests common fmt::fmt)
 target_include_directories(save_data_dialog_tests PRIVATE ${inc_headers})
+
+add_executable(msg_dialog_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/MsgDialogTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/dialog.cpp"
+	"${KYTY_SOURCE_DIR}/libs/saveDataDialog.cpp"
+)
+target_link_libraries(msg_dialog_tests common fmt::fmt)
+target_include_directories(msg_dialog_tests PRIVATE ${inc_headers})
+
+add_executable(link_tables_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/LinkTablesTests.cpp")
+target_include_directories(link_tables_tests PRIVATE ${inc_headers})
+
+add_executable(playgo_dialog_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PlayGoDialogTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/dialog.cpp"
+	"${KYTY_SOURCE_DIR}/libs/playGoDialog.cpp"
+	"${KYTY_SOURCE_DIR}/libs/saveDataDialog.cpp"
+)
+target_link_libraries(playgo_dialog_tests common fmt::fmt)
+target_include_directories(playgo_dialog_tests PRIVATE ${inc_headers})
+
+add_executable(np_session_signaling_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NpSessionSignalingTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/npSessionSignaling.cpp"
+)
+target_link_libraries(np_session_signaling_tests common fmt::fmt)
+target_include_directories(np_session_signaling_tests PRIVATE ${inc_headers})
 
 add_kyty_full_emulator_test(http_uri_parse_tests
 	"${KYTY_TESTS_DIR}/HttpUriParseTests.cpp")
@@ -678,6 +734,9 @@ add_kyty_full_emulator_test(libc_environment_tests
 
 add_kyty_full_emulator_test(http2_abort_request_tests
 	"${KYTY_TESTS_DIR}/Http2AbortRequestTests.cpp")
+
+add_kyty_full_emulator_test(web_client_tests
+	"${KYTY_TESTS_DIR}/WebClientTests.cpp")
 
 add_executable(rtc_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/RtcTests.cpp"
@@ -705,6 +764,14 @@ target_link_libraries(font_tests common SDL3::SDL3-static FFmpeg::ffmpeg kyty_te
 target_include_directories(font_tests PRIVATE ${inc_headers})
 target_compile_definitions(font_tests PRIVATE KYTY_NOTO_SANS_DIR="${KYTY_NOTO_SANS_DIR}")
 
+add_executable(vr_tracker2_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/VrTracker2Tests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libVrTracker2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(vr_tracker2_tests common kyty_test_gtest)
+target_include_directories(vr_tracker2_tests PRIVATE ${inc_headers})
+
 add_executable(event_queue_lifetime_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/EventQueueLifetimeTests.cpp"
 	"${KYTY_SOURCE_DIR}/kernel/eventQueue.cpp"
@@ -712,6 +779,46 @@ add_executable(event_queue_lifetime_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(event_queue_lifetime_tests common fmt::fmt)
 target_include_directories(event_queue_lifetime_tests PRIVATE ${inc_headers})
+
+# When the pass capture has a window open.
+add_executable(pass_capture_clock_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PassCaptureClockTests.cpp")
+target_include_directories(pass_capture_clock_tests PRIVATE ${inc_headers})
+
+# Where a patch file's writes go, on a made-up executable.
+add_executable(game_patch_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GamePatchTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/elf.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gamePatch.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(game_patch_tests common fmt::fmt nlohmann_json::nlohmann_json Zydis::Zydis)
+target_include_directories(game_patch_tests PRIVATE ${inc_headers})
+
+# Which title supports VR, on made-up executables.
+add_executable(vr_support_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/VrSupportTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/elf.cpp"
+	"${KYTY_SOURCE_DIR}/loader/vrSupport.cpp")
+target_link_libraries(vr_support_tests common fmt::fmt kyty_test_gtest)
+target_include_directories(vr_support_tests PRIVATE ${inc_headers})
+
+# The smallest time step a game takes (loader/timeStep.h): the shipped entries, the search and who holds the number.
+add_executable(time_step_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/TimeStepTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timeStep.cpp")
+target_link_libraries(time_step_tests nlohmann_json::nlohmann_json)
+target_include_directories(time_step_tests PRIVATE ${inc_headers})
+target_compile_definitions(time_step_tests PRIVATE KYTY_TITLE_DEFAULTS="${CMAKE_CURRENT_SOURCE_DIR}/beta/title-defaults")
+
+# What a game is told of its add-ons, and which titles' shipped data names some.
+add_executable(add_content_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/AddContentTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libNpEntitlementAccess.cpp"
+	"${KYTY_SOURCE_DIR}/loader/additionalContent.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(add_content_tests common fmt::fmt)
+target_include_directories(add_content_tests PRIVATE ${inc_headers})
+target_compile_definitions(add_content_tests PRIVATE KYTY_TITLE_DEFAULTS="${CMAKE_CURRENT_SOURCE_DIR}/beta/title-defaults")
 
 add_kyty_full_emulator_test(kernel_file_system_tests
 	"${KYTY_TESTS_DIR}/KernelFileSystemTests.cpp")
@@ -723,6 +830,17 @@ add_kyty_full_emulator_test(event_flag_tests
 add_kyty_full_emulator_test(semaphore_tests
 	"${KYTY_TESTS_DIR}/SemaphoreTests.cpp")
 
+# libkernel's answers where a console's were measured. Each case is a child process.
+add_kyty_full_emulator_test(kernel_console_rules_tests "${KYTY_TESTS_DIR}/KernelConsoleRulesTests.cpp")
+# Guest waits without a timeout: what ends them, what a signal and a cancel do. Each case is a child process.
+add_kyty_full_emulator_test(endless_wait_tests "${KYTY_TESTS_DIR}/EndlessWaitTests.cpp")
+# Guest threads canceled in a wait. Each case is a child process.
+add_kyty_full_emulator_test(cancel_wait_tests "${KYTY_TESTS_DIR}/CancelWaitTests.cpp")
+# What KYTY_WAIT_NO_TIMER saves, and what a clock read and a label's wake cost: run by hand.
+add_kyty_full_emulator_test(kernel_savings_bench "${KYTY_TESTS_DIR}/KernelSavingsBench.cpp")
+# The cost of the kernel objects' calls: run by hand.
+add_kyty_full_emulator_test(kernel_sync_bench "${KYTY_TESTS_DIR}/KernelSyncBench.cpp")
+
 add_kyty_full_emulator_test(kernel_module_info_tests "${KYTY_TESTS_DIR}/KernelModuleInfoTests.cpp")
 target_link_libraries(kernel_module_info_tests kyty_test_gtest)
 
@@ -732,45 +850,36 @@ add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(sync_on_address_tests common)
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
-
-# The guest dispatch signal block that pthread.cpp holds with a thread's native_mutex (POSIX hosts only).
-if(NOT WIN32)
-	add_executable(guest_signal_dispatch_block_tests EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/GuestSignalDispatchBlockTests.cpp")
-	target_link_libraries(guest_signal_dispatch_block_tests common)
-	target_include_directories(guest_signal_dispatch_block_tests PRIVATE ${inc_headers})
-endif()
-
-add_executable(image_page_table_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
-)
-target_link_libraries(image_page_table_tests common fmt::fmt)
-target_include_directories(image_page_table_tests PRIVATE ${inc_headers})
-
-add_kyty_full_emulator_test(shader_recompiler_compute_tests "${KYTY_TESTS_DIR}/ShaderRecompilerComputeTests.cpp")
-
-set(gpu_test_generated_dir "${PROJECT_BINARY_DIR}/gpu_test_shaders")
-foreach(test_shader gpu_test_ms_depth gpu_test_ray_query)
-	set(test_shader_spv "${gpu_test_generated_dir}/${test_shader}.spv")
-	set(test_shader_header "${gpu_test_generated_dir}/${test_shader}_spv.h")
-	string(TOUPPER "${test_shader}_SPV" test_shader_symbol)
-	add_custom_command(
-		OUTPUT "${test_shader_header}"
-		COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_test_generated_dir}"
-		COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
-		        -o "${test_shader_spv}" "${gpu_tiler_shader_dir}/${test_shader}.comp"
-		COMMAND ${CMAKE_COMMAND} -DINPUT=${test_shader_spv}
-		        -DOUTPUT=${test_shader_header} -DSYMBOL=${test_shader_symbol}
-		        -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
-		DEPENDS "${gpu_tiler_shader_dir}/${test_shader}.comp"
-		VERBATIM
-	)
-	target_sources(shader_recompiler_compute_tests PRIVATE "${test_shader_header}")
+# The same with a wait that looks at the value before it is in the queue, or before it is in the count of all waits: each passes
+# when it sees wakes lost. Run by hand.
+foreach(kyty_break order count)
+	set(kyty_broken "${CMAKE_CURRENT_BINARY_DIR}/syncOnAddressBroken_${kyty_break}.cpp")
+	add_custom_command(OUTPUT "${kyty_broken}"
+		COMMAND "${CMAKE_COMMAND}" "-DBREAK=${kyty_break}" "-DIN=${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp"
+			"-DOUT=${kyty_broken}" -P "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake"
+		DEPENDS "${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp" "${KYTY_TESTS_DIR}/BreakWakeOrder.cmake")
+	add_executable(sync_on_address_broken_${kyty_break} EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
+		"${kyty_broken}")
+	target_compile_definitions(sync_on_address_broken_${kyty_break} PRIVATE KYTY_TEST_BROKEN_WAKE_ORDER)
+	target_link_libraries(sync_on_address_broken_${kyty_break} common)
+	target_include_directories(sync_on_address_broken_${kyty_break} PRIVATE ${inc_headers})
 endforeach()
 
-add_kyty_full_emulator_test(agc_reset_table_cp_tests "${KYTY_TESTS_DIR}/AgcResetTableCpTests.cpp")
+# The guest dispatch signal block that pthread.cpp holds with a thread's native_mutex (POSIX hosts only).
+add_executable(guest_signal_dispatch_block_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GuestSignalDispatchBlockTests.cpp")
+target_link_libraries(guest_signal_dispatch_block_tests common)
+target_include_directories(guest_signal_dispatch_block_tests PRIVATE ${inc_headers})
 
-add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp")
+# The scheduler, the stream buffer, the detiler, the command processor's waits and flips, on a harness of their own (any Vulkan device will do).
+add_kyty_full_emulator_test(host_gpu_tests "${KYTY_TESTS_DIR}/HostGpuTests.cpp")
+# superkeka 77c6e3d54: the words of the KYTY_AGC_WORDS=1 builders (libs/agcWords.cpp).
+add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
+# libs/agc.cpp's builders against words a PS5 wrote, and the queue numbers of the submit calls.
+add_kyty_full_emulator_test(agc_builders_tests "${KYTY_TESTS_DIR}/AgcBuildersTests.cpp")
+
+add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp" OWN_OBJECTS)
 add_library(kyty_test_gtest STATIC EXCLUDE_FROM_ALL
 	"${KYTY_THIRD_PARTY_DIR}/fmt/test/gtest/gmock-gtest-all.cc")
 target_include_directories(kyty_test_gtest PUBLIC "${KYTY_THIRD_PARTY_DIR}/fmt/test/gtest")
@@ -783,20 +892,14 @@ target_link_libraries(net_resolver_tests kyty_test_gtest)
 add_kyty_full_emulator_test(user_service_tests "${KYTY_TESTS_DIR}/UserServiceTests.cpp")
 target_link_libraries(user_service_tests kyty_test_gtest)
 
-add_executable(dlss_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/DlssTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp")
-target_link_libraries(dlss_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
-target_include_directories(dlss_tests PRIVATE ${inc_headers})
+# Our libraries' answers beside a real console's; forks a child per group of calls.
+add_kyty_full_emulator_test(console_answer_tests "${KYTY_TESTS_DIR}/ConsoleAnswerTests.cpp")
+target_link_libraries(console_answer_tests kyty_test_gtest)
+target_compile_definitions(console_answer_tests PRIVATE KYTY_CONSOLE_ANSWERS="${KYTY_TESTS_DIR}/data/console-answers")
 
-if (WIN32)
-	add_executable(fsr_tests EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/FsrTests.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp")
-	target_link_libraries(fsr_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
-	target_include_directories(fsr_tests PRIVATE ${inc_headers})
-endif()
+# Small answers of the system libraries, called as a title calls them.
+add_kyty_full_emulator_test(library_answers_tests "${KYTY_TESTS_DIR}/LibraryAnswersTests.cpp")
+target_link_libraries(library_answers_tests kyty_test_gtest)
 
 add_executable(psml_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PsmlTests.cpp"
@@ -808,19 +911,10 @@ target_include_directories(psml_tests PRIVATE ${inc_headers})
 target_compile_definitions(virtual_memory_allocation_tests PRIVATE
 	KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS=1)
 
-add_executable(gpu_blit_shader_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/GpuBlitShaderTests.cpp"
-	"${gpu_blit_generated_dir}/gpu_mesh_indirect_spv.h")
-target_link_libraries(gpu_blit_shader_tests kyty_test_gtest Vulkan::Headers)
-target_include_directories(gpu_blit_shader_tests PRIVATE ${inc_headers})
-
 # These tests use exceptions.
-if(NOT KYTY_CLANG_CL)
-	foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests
-			virtual_memory_allocation_tests)
-		target_compile_options(${kyty_exception_test} PRIVATE -fexceptions)
-	endforeach()
-endif()
+foreach(kyty_exception_test virtual_memory_allocation_tests)
+	target_compile_options(${kyty_exception_test} PRIVATE -fexceptions)
+endforeach()
 
 if(BUILD_TESTING)
 	add_test(NAME emulator_user_name_cli
@@ -834,39 +928,61 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --present-mode Invalid)
 	set_tests_properties(emulator_present_mode_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
-	add_test(NAME gpu_blit_shader COMMAND $<TARGET_FILE:gpu_blit_shader_tests>)
-	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
-	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
-	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
-	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME memory_budget COMMAND $<TARGET_FILE:memory_budget_tests>)
 	add_test(NAME malloc_tuning COMMAND $<TARGET_FILE:malloc_tuning_tests>)
+	add_test(NAME child_launcher COMMAND $<TARGET_FILE:child_launcher_tests>)
+	add_test(NAME system_params COMMAND $<TARGET_FILE:system_params_tests>)
 	add_test(NAME avplayer_nv12 COMMAND $<TARGET_FILE:avplayer_nv12_tests>)
-	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
+	add_test(NAME long_wait COMMAND $<TARGET_FILE:long_wait_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
+	if(TARGET pkg_archive_tests)
+		add_test(NAME pkg_archive COMMAND $<TARGET_FILE:pkg_archive_tests>)
+	endif()
 	add_test(NAME direct_read COMMAND $<TARGET_FILE:direct_read_tests>)
+	add_test(NAME notice_screen COMMAND $<TARGET_FILE:notice_screen_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
-	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
+	add_test(NAME rpf9_archive COMMAND $<TARGET_FILE:rpf9_archive_tests>)
+	add_test(NAME gfx_abc COMMAND $<TARGET_FILE:gfx_abc_tests>)
+	add_test(NAME gfx_movie COMMAND $<TARGET_FILE:gfx_movie_tests>)
+	add_test(NAME pad_glyphs COMMAND $<TARGET_FILE:pad_glyphs_tests>)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
+	add_test(NAME headset_picture COMMAND $<TARGET_FILE:headset_picture_tests>)
+	add_test(NAME overlay_code COMMAND $<TARGET_FILE:overlay_code_tests>)
+	add_test(NAME headset_overlay COMMAND $<TARGET_FILE:headset_overlay_tests>)
+	add_test(NAME headset_link COMMAND $<TARGET_FILE:headset_link_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
-	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
-	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
-	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME event_queue_lifetime_wake_all COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	set_tests_properties(event_queue_lifetime_wake_all PROPERTIES ENVIRONMENT "KYTY_EQUEUE_WAKE_ALL=1")
+	if(TARGET game_patch_tests)
+		add_test(NAME game_patch COMMAND $<TARGET_FILE:game_patch_tests>)
+	endif()
+	add_test(NAME pass_capture_clock COMMAND $<TARGET_FILE:pass_capture_clock_tests>)
+	add_test(NAME add_content COMMAND $<TARGET_FILE:add_content_tests>)
+	add_test(NAME time_step COMMAND $<TARGET_FILE:time_step_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
+	add_test(NAME kernel_file_system_mutex_fast COMMAND $<TARGET_FILE:kernel_file_system_tests>)
+	set_tests_properties(kernel_file_system_mutex_fast PROPERTIES ENVIRONMENT "KYTY_GUEST_MUTEX_FAST=1")
 	add_test(NAME event_flag COMMAND $<TARGET_FILE:event_flag_tests>)
+	if(TARGET kernel_console_rules_tests)
+		add_test(NAME kernel_console_rules COMMAND $<TARGET_FILE:kernel_console_rules_tests>)
+		add_test(NAME endless_wait COMMAND $<TARGET_FILE:endless_wait_tests>)
+		add_test(NAME cancel_wait COMMAND $<TARGET_FILE:cancel_wait_tests>)
+	endif()
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	if(TARGET guest_signal_dispatch_block_tests)
 		add_test(NAME guest_signal_dispatch_block COMMAND $<TARGET_FILE:guest_signal_dispatch_block_tests>)
 	endif()
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
+	foreach(mode 1 neuralx)
+		add_test(NAME audio_out2_port_spatial_${mode} COMMAND $<TARGET_FILE:audio_out2_port_tests>)
+		set_tests_properties(audio_out2_port_spatial_${mode} PROPERTIES ENVIRONMENT "KYTY_AUDIO_SPATIAL=${mode}")
+	endforeach()
 	add_test(NAME audio_out_timing COMMAND $<TARGET_FILE:audio_out_timing_tests>)
 	add_test(NAME ngs2_sampler COMMAND $<TARGET_FILE:ngs2_sampler_tests>)
 	add_test(NAME ajm_resample COMMAND $<TARGET_FILE:ajm_resample_tests>)
@@ -874,7 +990,16 @@ if(BUILD_TESTING)
 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME render_resolution COMMAND $<TARGET_FILE:render_resolution_tests>)
-	add_test(NAME pad_follow COMMAND $<TARGET_FILE:pad_follow_tests>)
+	add_test(NAME image_pipeline COMMAND $<TARGET_FILE:image_pipeline_tests>)
+	add_test(NAME picture_control COMMAND $<TARGET_FILE:picture_control_tests>)
+	add_test(NAME pad_players COMMAND $<TARGET_FILE:pad_players_tests>)
+	add_test(NAME pad_shaping COMMAND $<TARGET_FILE:pad_shaping_tests>)
+	add_test(NAME menu_user_name COMMAND $<TARGET_FILE:menu_user_name_tests>)
+	add_test(NAME menu_language COMMAND $<TARGET_FILE:menu_language_tests>)
+	add_test(NAME menu_vr COMMAND $<TARGET_FILE:menu_vr_tests>)
+	add_test(NAME vr_support COMMAND $<TARGET_FILE:vr_support_tests>)
+	add_test(NAME menu_every_game COMMAND $<TARGET_FILE:menu_every_game_tests>)
+	add_test(NAME hdr_calibration COMMAND $<TARGET_FILE:hdr_calibration_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
 	if(TARGET save_data_transaction_tests)
@@ -883,129 +1008,72 @@ if(BUILD_TESTING)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
 	add_test(NAME jpeg_enc COMMAND $<TARGET_FILE:jpeg_enc_tests>)
-	add_test(NAME occlusion_queries COMMAND $<TARGET_FILE:occlusion_queries_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
+	add_test(NAME msg_dialog COMMAND $<TARGET_FILE:msg_dialog_tests>)
+	add_test(NAME link_tables COMMAND $<TARGET_FILE:link_tables_tests>)
+	add_test(NAME playgo_dialog COMMAND $<TARGET_FILE:playgo_dialog_tests>)
+	add_test(NAME np_session_signaling COMMAND $<TARGET_FILE:np_session_signaling_tests>)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME libc_environment COMMAND $<TARGET_FILE:libc_environment_tests>)
 	add_test(NAME http2_abort_request COMMAND $<TARGET_FILE:http2_abort_request_tests>)
+	if (TARGET web_client_tests)
+		add_test(NAME web_client COMMAND $<TARGET_FILE:web_client_tests>)
+	endif()
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
-	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
-	add_test(NAME shader_recompiler_tessellation
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
-	add_test(NAME shader_recompiler_float_min_max
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --float-min-max-only)
-	add_test(NAME shader_recompiler_relaxed_float
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --relaxed-float-only)
-	add_test(NAME shader_recompiler_vop3_conversions
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vop3-conversions-only)
-	add_test(NAME shader_recompiler_quadmask
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --quadmask-only)
-	add_test(NAME shader_recompiler_integer16_ternary
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --integer16-ternary-only)
-	add_test(NAME shader_recompiler_mad_u16
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-u16-only)
-	add_test(NAME shader_recompiler_mul_hi24
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mul-hi24-only)
-	add_test(NAME shader_recompiler_alignbyte
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --alignbyte-only)
-	add_test(NAME graphics_pipeline_rasterization
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --polygon-mode-only)
-	add_test(NAME graphics_draw_offsets
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-offset-only)
+	if (TARGET console_answer_tests)
+		add_test(NAME console_answers COMMAND $<TARGET_FILE:console_answer_tests>)
+	endif()
+	add_test(NAME library_answers COMMAND $<TARGET_FILE:library_answers_tests>)
+	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
-	add_test(NAME agc_reset_table_cp COMMAND $<TARGET_FILE:agc_reset_table_cp_tests>)
+	add_test(NAME host_gpu COMMAND $<TARGET_FILE:host_gpu_tests>)
+	add_test(NAME agc_builders COMMAND $<TARGET_FILE:agc_builders_tests>)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)
-	add_test(NAME pssr COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --pssr-only)
 	add_test(NAME guest_red_zone_patcher
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --red-zone-patcher-only)
-	add_test(NAME command_scheduler_timeline
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --scheduler-only)
-	add_test(NAME stream_buffer_ring
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --stream-buffer-only)
-	add_test(NAME gpu_command_lane
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-command-lane-only)
-	add_test(NAME pm4_flip
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-only)
-	add_test(NAME video_out_flip_rate
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-rate-only)
-	add_test(NAME video_out_hdr10_to_sdr
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --video-out-only)
-	add_test(NAME depth_bits
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-bits-only)
-	add_test(NAME srgb_texture
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srgb-texture-only)
-	add_test(NAME device_creation
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --device-creation-only)
-	add_test(NAME msaa_storage
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --msaa-storage-only)
-	add_test(NAME pm4_context_state
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --context-state-only)
-	add_test(NAME gpu_tiler
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-tiler-only)
-	add_test(NAME image_transfer_layout
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-layout-only)
-
-	add_test(NAME texture_cache_layered_image
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --layered-image-only)
-	add_test(NAME host_image_allocation
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --host-image-allocation-only)
-	add_test(NAME texture_cache_image_views
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-view-cache-only)
-	add_test(NAME texture_cache_storage_sampled
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --storage-sampled-only)
-	add_test(NAME texture_cache_depth_readback
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-readback-only)
-	add_test(NAME compute_meta_clear_classification
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compute-meta-clear-only)
-	add_test(NAME buffer_cache_dirty_gc
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
-	add_test(NAME color_render_target_1d
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
-
-	add_test(NAME texture_cache_image_overlap
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
-	add_test(NAME texture_cache_htile_clear
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
-	add_test(NAME buffer_cache_ranges
-		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
 
 	add_custom_target(kyty_tests DEPENDS
-		gpu_blit_shader_tests
 		ime_dialog_tests
-		shader_cfg_tests
-		scalar_provenance_tests
-		image_page_table_tests
-		memory_tracker_tests
 		memory_budget_tests
 		malloc_tuning_tests
+		child_launcher_tests
+		system_params_tests
 		avplayer_nv12_tests
-		page_manager_tests
 		build_flags_tests
+		long_wait_tests
 		archive_file_tests
 		direct_read_tests
+		notice_screen_tests
 		trophy_system_tests
 		avplayer_file_tests
 		vdecsw_tests
 		bit_array_tests
-		lru_cache_tests
+		rpf9_archive_tests
+		gfx_abc_tests
+		gfx_movie_tests
+		pad_glyphs_tests
 		game_restart_tests
+		headset_picture_tests
+		overlay_code_tests
+		headset_overlay_tests
+		headset_link_tests
 		video_out_vrr_tests
 		common_tests
-		shader_vertex_metadata_tests
-		resource_materialization_tests
-		resource_tracking_tests
 		event_queue_lifetime_tests
+		pass_capture_clock_tests
+		add_content_tests
+		time_step_tests
 		kernel_file_system_tests
 		sync_on_address_tests
-		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
-		agc_reset_table_cp_tests
+		host_gpu_tests
+		agc_builders_tests
 		audio_out2_port_tests
 		audio_out_timing_tests
 		ngs2_sampler_tests
@@ -1014,15 +1082,27 @@ if(BUILD_TESTING)
 		pad_haptics_tests
 		controller_settings_tests
 		render_resolution_tests
-		pad_follow_tests
+		image_pipeline_tests
+		picture_control_tests
+		pad_players_tests
+		pad_shaping_tests
+		menu_user_name_tests
+		menu_language_tests
+		menu_vr_tests
+		vr_support_tests
+		menu_every_game_tests
+		hdr_calibration_tests
 		host_input_tests
 		save_data_memory_tests
 		png_enc_tests
 		jpeg_dec_tests
 		jpeg_enc_tests
-		occlusion_queries_tests
 		ces_tests
 		save_data_dialog_tests
+		msg_dialog_tests
+		link_tables_tests
+		playgo_dialog_tests
+		np_session_signaling_tests
 		http_uri_parse_tests
 		libc_environment_tests
 		http2_abort_request_tests
@@ -1030,54 +1110,89 @@ if(BUILD_TESTING)
 		playgo_tests
 		psml_tests
 		user_service_tests
+		library_answers_tests
+		vr_tracker2_tests
 	)
 	if(TARGET save_data_transaction_tests)
 		add_dependencies(kyty_tests save_data_transaction_tests)
 	endif()
+	if(TARGET web_client_tests)
+		add_dependencies(kyty_tests web_client_tests)
+	endif()
+	if(TARGET console_answer_tests)
+		add_dependencies(kyty_tests console_answer_tests)
+	endif()
+	if(TARGET game_patch_tests)
+		add_dependencies(kyty_tests game_patch_tests)
+	endif()
 	if(TARGET guest_signal_dispatch_block_tests)
 		add_dependencies(kyty_tests guest_signal_dispatch_block_tests)
 	endif()
-endif()
-
-# Test Darwin signal-context restoration for SSE4a instructions.
-if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
-		(NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")))
-	add_executable(macos_sse4a_tests EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/macosSse4aTests.cpp"
-		"${KYTY_SOURCE_DIR}/loader/x64InstructionEmulator.cpp"
-		"${KYTY_SOURCE_DIR}/loader/guestInstructionPatcher.cpp"
-	)
-	target_link_libraries(macos_sse4a_tests common fmt::fmt Zydis::Zydis xbyak::xbyak)
-	target_include_directories(macos_sse4a_tests PRIVATE ${inc_headers})
-	if(BUILD_TESTING)
-		add_test(NAME macos_sse4a COMMAND $<TARGET_FILE:macos_sse4a_tests>)
-		set_tests_properties(macos_sse4a PROPERTIES TIMEOUT 15)
-		add_dependencies(kyty_tests macos_sse4a_tests)
+	if(TARGET pkg_archive_tests)
+		add_dependencies(kyty_tests pkg_archive_tests)
 	endif()
 endif()
 
 include("${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeGpu.cmake")
 
-add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" "${KYTY_SOURCE_DIR}/buildTime.cpp" ${kyty_emulator_src})
-add_dependencies(kyty_emulator KytyBuildTime)
-configure_macos_guest_address_space(kyty_emulator)
-
-# BC-250 fork: the native HLX upscaler and FSR 3 frame generation (graphics/native_gpu/nativeUpscaler.cpp,
-# graphics/presentation/window/frameGen.cpp, AMD FidelityFX SDK in 3rdparty/fidelityfx). OFF: the plain emulator.
+# BC-250 fork: the native HLX upscaler, FSR 3.1 upscaling and FSR 3 frame generation (graphics/picture/run,
+# graphics/picture/upscale/fsr31, graphics/picture/framegen/fsr3, AMD FidelityFX SDK in 3rdparty/fidelityfx). OFF: the plain emulator.
 option(KYTY_NATIVE_UPSCALER "Build the BC-250 native upscaler and FSR 3 frame generation" OFF)
+set(kyty_executable_src ${kyty_emulator_src})
+if(KYTY_NATIVE_UPSCALER AND LINUX)
+	list(REMOVE_ITEM kyty_executable_src "${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeUpscalerOff.cpp")
+	file(GLOB kyty_picture_run_src CONFIGURE_DEPENDS "${KYTY_SOURCE_DIR}/graphics/picture/run/*.cpp")
+	list(APPEND kyty_executable_src ${kyty_picture_run_src} "${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeUpscaler.cpp")
+endif()
+
+add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" "${KYTY_SOURCE_DIR}/buildTime.cpp" "${KYTY_SOURCE_DIR}/profileCounts.cpp" ${kyty_executable_src})
+add_dependencies(kyty_emulator KytyBuildTime)
+
 if(KYTY_NATIVE_UPSCALER AND LINUX)
 	add_subdirectory("${KYTY_THIRD_PARTY_DIR}/fidelityfx" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty/fidelityfx")
 	target_compile_definitions(kyty_emulator PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
 	target_link_libraries(kyty_emulator kyty_fidelityfx)
+	file(GLOB kyty_fsr3_generator_src CONFIGURE_DEPENDS
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/*.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/*.h"
+	)
+	list(FILTER kyty_fsr3_generator_src EXCLUDE REGEX "/memoryNeed\\.cpp$") # (in every build: it needs no Vulkan, and framegen/memoryNeed.cpp asks it)
+	file(GLOB kyty_fsr31_upscaler_src CONFIGURE_DEPENDS
+		"${KYTY_SOURCE_DIR}/graphics/picture/upscale/fsr31/*.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/upscale/fsr31/*.h"
+	)
+	target_sources(kyty_emulator PRIVATE ${kyty_fsr3_generator_src} ${kyty_fsr31_upscaler_src})
 	# The in-process FSR 3.1 upscaler on synthetic frames: GPU time per dispatch, no game (tests/NativeFsr3Bench.cpp).
 	# Runs on the BC-250 only; not part of kyty_tests.
 	find_package(Threads REQUIRED)
 	add_executable(native_fsr3_bench EXCLUDE_FROM_ALL
 		"${KYTY_TESTS_DIR}/NativeFsr3Bench.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeFsr3.cpp")
+		"${KYTY_SOURCE_DIR}/graphics/picture/base/base.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/control/fsr31Settings.cpp"
+		${kyty_fsr31_upscaler_src})
 	target_include_directories(native_fsr3_bench PRIVATE ${inc_headers})
 	target_compile_definitions(native_fsr3_bench PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
 	target_link_libraries(native_fsr3_bench PRIVATE kyty_fidelityfx fmt::fmt Threads::Threads ${CMAKE_DL_LIBS})
+
+	# The frame generators (the folders of graphics/picture/framegen) with the real FidelityFX, over a Vulkan device that only keeps books:
+	# what is left behind, what memory is held, layouts and sizes, what is said to the player. No GPU. MAKO FG's program is a stand-in there,
+	# started by tests/generators/standInProgram.cpp in place of common/childLauncher.cpp.
+	file(GLOB picture_generator_tests_src CONFIGURE_DEPENDS
+		"${KYTY_TESTS_DIR}/generators/*.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/*/*.cpp")
+	add_executable(picture_generator_tests EXCLUDE_FROM_ALL
+		${picture_generator_tests_src}
+		"${KYTY_TESTS_DIR}/picture/main.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/base/base.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/dumpNumber.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/fidelityFxBytes.cpp")
+	target_include_directories(picture_generator_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
+	target_compile_definitions(picture_generator_tests PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
+	target_link_libraries(picture_generator_tests PRIVATE kyty_fidelityfx fmt::fmt Vulkan::Headers Threads::Threads ${CMAKE_DL_LIBS})
+	if(BUILD_TESTING)
+		add_test(NAME picture_generator COMMAND $<TARGET_FILE:picture_generator_tests>)
+		add_dependencies(kyty_tests picture_generator_tests)
+	endif()
 endif()
 # BC-250 fork, release packages: link against the libm of an older distribution (a directory holding its libm.so,
 # e.g. a symlink to SteamOS's libm.so.6) so the binary also runs on that glibc. Only libm's newest symbol versions
@@ -1104,6 +1219,24 @@ add_custom_target(kyty_touch_cursors
 add_dependencies(kyty_emulator kyty_touch_cursors)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/cursors" DESTINATION assets)
 
+# KYTY_PAD_GLYPHS: PPSA38500's Settings controller pictures (loader/padGlyphs.h; assets/pad-glyphs/README.md)
+add_custom_target(kyty_pad_glyph_pictures
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/pad-glyphs"
+		"$<TARGET_FILE_DIR:kyty_emulator>/assets/pad-glyphs"
+	VERBATIM)
+add_dependencies(kyty_emulator kyty_pad_glyph_pictures)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/pad-glyphs" DESTINATION assets)
+
+# The cat of the screen that says why a game ended (presentation/noticeScreen.h; assets/end-screen/README.md)
+add_custom_target(kyty_end_screen_pictures
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/end-screen"
+		"$<TARGET_FILE_DIR:kyty_emulator>/assets/end-screen"
+	VERBATIM)
+add_dependencies(kyty_emulator kyty_end_screen_pictures)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/end-screen" DESTINATION assets)
+
 set(KYTY_NOTO_SANS_FONTS
 	"${KYTY_NOTO_SANS_DIR}/NotoSans-Regular.ttf"
 	"${KYTY_NOTO_SANS_DIR}/NotoSans-Bold.ttf"
@@ -1117,18 +1250,12 @@ add_custom_target(kyty_noto_sans_fonts
 add_dependencies(kyty_emulator kyty_noto_sans_fonts)
 install(FILES ${KYTY_NOTO_SANS_FONTS} DESTINATION assets/fonts)
 
+include("${KYTY_SOURCE_DIR}/profileGuided.cmake")
+get_target_property(kyty_all_src kyty_emulator SOURCES)
+kyty_pgo(${kyty_all_src})
+
 target_link_libraries(kyty_emulator ${kyty_emulator_link_libraries})
-if (WIN32)
-	target_link_libraries(kyty_emulator opengl32)
-	target_link_libraries(kyty_emulator iphlpapi)
-	target_link_libraries(kyty_emulator setupapi)
-	target_link_libraries(kyty_emulator ws2_32)
-	target_link_libraries(kyty_emulator dxgi)
-endif()
-if (KYTY_CLANG_CL)
-	target_link_libraries(kyty_emulator onecore)
-endif()
-if (CLANG AND NOT KYTY_CLANG_CL)
+if (CLANG)
 	target_link_libraries(kyty_emulator pthread)
 endif()
 # dlopen/dlsym/dladdr for RenderDoc.
@@ -1148,6 +1275,15 @@ if(LINUX)
 		target_compile_definitions(kyty_emulator PRIVATE KYTY_DIRECT_PRESENT=1)
 		target_link_libraries(kyty_emulator PkgConfig::KYTY_XCB)
 		message(STATUS "Direct present: built with xcb, xcb-dri3 and xcb-present")
+
+		# What gamescope says on its root window: the real vrr.cpp with xcb's headers, and in place of its library an X server of the test's own.
+		add_executable(video_out_gamescope_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VideoOutGamescopeTests.cpp")
+		target_include_directories(video_out_gamescope_tests PRIVATE ${inc_headers} $<TARGET_PROPERTY:PkgConfig::KYTY_XCB,INTERFACE_INCLUDE_DIRECTORIES>)
+		target_link_libraries(video_out_gamescope_tests PRIVATE Threads::Threads)
+		if(BUILD_TESTING)
+			add_test(NAME video_out_gamescope COMMAND $<TARGET_FILE:video_out_gamescope_tests>)
+			add_dependencies(kyty_tests video_out_gamescope_tests)
+		endif()
 	else()
 		message(STATUS "Direct present: xcb-dri3 or xcb-present not found, flips go through Vulkan only")
 	endif()
@@ -1160,17 +1296,8 @@ include_what_you_use(kyty_emulator "${inc_headers}")
 set(KYTY_EMULATOR_MAP_NAME "kyty_emulator_${KYTY_COMPILER_ID}_${KYTY_LINKER_ID}.map")
 
 set(KYTY_EMULATOR_MAP_LINK_PATH "${CMAKE_CURRENT_BINARY_DIR}/${KYTY_EMULATOR_MAP_NAME}")
-set(KYTY_EMULATOR_PDB_LINK_PATH "${CMAKE_CURRENT_BINARY_DIR}/kyty_emulator.pdb")
 
-if(KYTY_CLANG_CL)
-	target_link_options(kyty_emulator PRIVATE
-		"/DYNAMICBASE:NO"
-		"/DEBUG:FULL"
-		"/PDB:${KYTY_EMULATOR_PDB_LINK_PATH}"
-		"/lldmap:${KYTY_EMULATOR_MAP_LINK_PATH}"
-	)
-	add_custom_command(TARGET kyty_emulator POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" $<TARGET_FILE_DIR:kyty_emulator>/libwinpthread-1.dll)
-elseif(WIN32 OR LINUX)
+if(LINUX)
 	set_target_properties(kyty_emulator PROPERTIES LINK_FLAGS "${KYTY_LD_OPTIONS}")
 	# LINK_FLAGS is a space-delimited string: a -Map path containing spaces would
 	# be split into bogus arguments, so pass it as a discrete link option instead.
@@ -1185,19 +1312,15 @@ if(LINUX AND NOT KYTY_KEEP_SYMBOLS)
     )
 endif()
 
-if(APPLE)
-	# The emulator writes x86-64 trampolines/PLT stubs into memory and executes them, and
-	# runs guest code under Rosetta. That requires the JIT / unsigned-executable-memory
-	# entitlements, so re-sign the binary after every link (an unsigned/relinked binary
-	# reverts to the hardened defaults and aborts when it first executes written code).
-	add_custom_command(TARGET kyty_emulator POST_BUILD
-		COMMAND codesign -s - --force --options runtime
-			--entitlements "${KYTY_SOURCE_DIR}/macos_jit.entitlements"
-			$<TARGET_FILE:kyty_emulator>
-		COMMENT "Codesign kyty_emulator with JIT entitlements (macOS)")
-endif()
-
 install(TARGETS kyty_emulator DESTINATION .)
+# KytyLink's codec, which this build does not make (docs/VR.md): taken along when it lies beside the emulator, as one file whatever the
+# name is a link to. The licence goes with every build, for the header is compiled in.
+install(CODE "
+	file(REAL_PATH \"$<TARGET_FILE_DIR:kyty_emulator>/libpyrowave-shared.so.1\" codec)
+	if(EXISTS \"\${codec}\")
+		file(INSTALL \"\${codec}\" DESTINATION \"\${CMAKE_INSTALL_PREFIX}\" RENAME libpyrowave-shared.so.1)
+	endif()")
+install(FILES "${KYTY_THIRD_PARTY_DIR}/pyrowave/LICENSE" DESTINATION licenses/pyrowave)
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 
@@ -1205,7 +1328,4 @@ if(KYTY_BUILD_LAUNCHER)
 		target_link_options(launcher PRIVATE $<$<CONFIG:Release>:-Wl,--strip-all>)
 		target_link_options(kyty_updater PRIVATE $<$<CONFIG:Release>:-Wl,--strip-all>)
 	endif()
-endif()
-if(KYTY_CLANG_CL)
-	install(FILES "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" DESTINATION .)
 endif()

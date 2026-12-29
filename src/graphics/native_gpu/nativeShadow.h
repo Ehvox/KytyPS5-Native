@@ -1,31 +1,25 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESHADOW_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVESHADOW_H_
 
+#include "graphics/guest_gpu/guestQueues.h"
+
 #include <bitset>
 #include <cstdint>
 #include <functional>
 #include <span>
 #include <vector>
 
-// Shadow-mode native GPU submission for the BC-250. Called from Kyty's DCB submit path, it reads
-// the guest draw command buffer, translates it to a native amdgpu IB and submits it to the gfx
-// ring alongside Kyty's normal Vulkan path, purely to measure whether native frames complete.
-//
-// It is a no-op unless BOTH env switches are set:
-//   KYTY_NATIVE_GPU_GEM=1    guest memory is backed by amdgpu GEM buffers and bound into the GPU VM
-//   KYTY_NATIVE_GPU_SHADOW=1 translate and submit each DCB natively
+// The title's GPU work on the PS5's APU: every command buffer it submits is read, translated where amdgpu needs other
+// packets, and submitted to the gfx and compute rings. ("Shadow" is from the time when it ran beside a Vulkan renderer.)
 //
 // Diagnostics: KYTY_NATIVE_GPU_STATS=1 logs pipeline statistics (vertices, primitives, pixel shader
 // invocations) of the first frames with draws; KYTY_NATIVE_GPU_DUMP_REGS=<frame> writes the
 // shadowed register state of that frame to KYTY_NATIVE_GPU_DUMP_DIR.
-//
-// It never changes what the Vulkan path does, so default behaviour (either switch unset) is
-// byte-for-byte upstream.
 
 namespace Libs::Graphics::NativeGpu {
 
-// On the PS5's APU (BC-250, PS5 under Linux) turns native mode on unless the switches are set by hand
-// or KYTY_NATIVE_GPU=0 (nativeDefaults.cpp). Called first in main.
+// Before a title's memory is set up: the settings of the PS5's APU (BC-250, PS5 under Linux), or, without one, the reason
+// and the end of the process (nativeDefaults.cpp).
 void ApplyNativeDefaults();
 
 // Translates and natively submits one guest DCB in shadow mode. Does nothing unless enabled. On a
@@ -38,12 +32,11 @@ void ShadowSubmitDcb(const uint32_t* dcb, uint32_t size_in_dwords);
 // ring and waits between the rings are real GPU waits.
 void ShadowSubmitAcb(const uint32_t* acb, uint32_t size_in_dwords);
 
-// Guest queues: 0x20 + n (7 pipes x 8 queues) are a title's compute queues, any other number a graphics
-// queue. kGuestAgrQueue is the title's second graphics ring, the one the PS5 kernel gives it next to the
+// Guest queues: 0x20 to 0x58 are a title's compute queues (IsGuestComputeQueue, guestQueues.h), 0 its main graphics
+// queue; the submit calls let no other number of the title's through. kGuestAgrQueue is the title's second graphics ring, the one the PS5 kernel gives it next to the
 // main ring ("AGR", gfx pipe 0 queue 1, its own registers): sceAgcDriverAgrSubmitDcb's buffers. No queue
 // context carries that number.
 constexpr uint32_t kGuestAgrQueue = 0x100;
-constexpr bool     IsGuestComputeQueue(uint32_t queue) { return queue >= 0x20u && queue < 0x58u; }
 
 // KYTY_NATIVE_GPU_THREAD=1: submissions go through a pipeline (ShadowEnqueue) instead of running on the
 // caller's thread: `then` (handing the buffer to Kyty's command processor) runs once the native GPU
@@ -61,7 +54,8 @@ void ShadowEnqueue(const uint32_t* buffer, uint32_t size_in_dwords, uint32_t que
 // back Kyty writing them): the GPU writes the guest's labels, EOP interrupts come from a tracker that
 // watches the GPU pass points in the IB, and `then` gets only the packets Kyty's command processor
 // still has to run (flips, waits for a flip), or nothing at all, instead of the whole guest buffer,
-// which Kyty then never reads again. Buffers the native path refuses still go to Kyty whole.
+// which Kyty then never reads again. A buffer the native path refuses is walked whole for its labels
+// and flips, and its GPU work is lost (counted in the log, "LEFT OUT").
 bool ShadowNativeLabels();
 // What native labels signal on the host: a queue's EOP interrupt (event id: 0 for the graphics queues,
 // else the guest compute queue) and the reference clock written for timestamp labels.
@@ -80,6 +74,15 @@ void ShadowSetFlipAheadHost(std::function<bool(uint32_t ctx)> ahead);
 // the pipeline's worker (above) instead of at the flip's interrupt. The one switch for nativeShadow.cpp and
 // videoOut.cpp, so the worker never collects flips the video-out side would not take, or the other way round.
 bool FlipAheadEnabled();
+// KYTY_FLIP_AHEAD_FENCE (read once; on unless "0"): the passes of a flip queued ahead wait on the GPU for the title's
+// graphics job that ends in the flip's release. Without it nothing orders the two: the kernel holds a job back until the
+// ring is empty when it needs a page-table flush first, and the presenter's job, submitted later, then runs before the
+// frame is rendered and shows the buffer's previous picture (PPSA38500, 2026-12-20: every second frame two frames old).
+// A flip with no fence to wait on is not queued ahead: its frame is taken at its interrupt.
+bool FlipAheadFenceOn();
+// From the GPU thread, in the flip-ahead call of the EOP flip `ctx`: the fence the pipeline's worker left for it, a sync
+// file the caller owns (-1: none).
+int ShadowTakeFlipFence(uint32_t ctx);
 
 // Guest memory rendered natively, as pieces of exported GPU buffers (dma-buf fd, buffer size, offset,
 // length), so Kyty's presenter can copy a surface on the GPU instead of reading it on the CPU. False
@@ -117,6 +120,11 @@ struct NativeDisplaySurface {
 	uint32_t height        = 0;
 	uint32_t format        = 0; // texture descriptor format
 	uint32_t tile_mode     = 0; // texture descriptor tile mode
+	// KYTY_PRESENT_DCC_IMPORT=3: guest range [plain_release, plain_release + plain_size), whole GEM blocks of the
+	// backing that hold the plain buffer and nothing else (given back once the buffer is shown through its DCC
+	// import); plain_size 0 otherwise.
+	uint64_t plain_release = 0;
+	uint64_t plain_size    = 0;
 };
 // How video-out buffers reach the presenter in native primary mode with GEM backing (0 outside it, and with direct
 // scan-out, which shows the title's buffer itself). 2, the default: buffers registered with DCC keep it and are
@@ -139,6 +147,87 @@ int ShadowDisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain);
 // plain buffer to present. The flip's command buffer carried the copy pass, or (a flip submitted from the CPU has no
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
+// A headset picture. The PS5 shows a headset's textures by a shader of its own (the reprojection), which reads them as
+// the title describes them: layer, DCC and all. So does this pass: it reads each texture through that descriptor and
+// writes the plain texels side by side into `plain`.
+struct NativeEyePicture {
+	std::span<const std::array<uint32_t, 8>> eyes; // one or two texture descriptors, the left eye first
+	uint32_t                                 width = 0; // of one eye in `plain`
+	// For foveated textures: where each pixel of the picture lies in the texture, as normalized coordinates, `width` columns
+	// then `plain.height` rows, an eye after the other. Empty: pixel for pixel. `map_at`: guest memory for them.
+	std::span<const float>                   map;
+	uint64_t                                 map_at = 0;
+	NativeDisplaySurface                     plain;     // `plain`, `size`, `width` (of all textures), `height`, `format`, `tile_mode`
+};
+// Runs the pass and waits for it (up to 1 s). Null when the picture is there, else why it is not.
+const char* ShadowCopyEyes(const NativeEyePicture& picture);
+// KYTY_PRESENT_DCC_COMPARE (swapchain.cpp, test): for a plain copy's address, the buffer it is copied from and how the
+// title draws that buffer with DCC: `dcc` is the metadata address its draws use (0: not learned yet), `dcc6`/`dcc7`
+// dwords 6 and 7 of the title's descriptor, `registered_dcc` the metadata it was registered with.
+struct NativeDisplayDcc {
+	uint64_t source         = 0;
+	uint64_t size           = 0;
+	uint64_t dcc            = 0;
+	uint64_t dcc_size       = 0;
+	uint64_t registered_dcc = 0;
+	uint32_t dcc6           = 0;
+	uint32_t dcc7           = 0;
+	uint32_t control        = 0; // the title's CB_COLORn_DCC_CONTROL
+	uint32_t width          = 0;
+	uint32_t height         = 0;
+};
+bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out);
+// A video-out buffer's DCC layout, by the title's CB_COLORn_DCC_CONTROL (MAX_UNCOMPRESSED_BLOCK_SIZE bits 3:2,
+// MAX_COMPRESSED_BLOCK_SIZE bits 6:5, INDEPENDENT_64B_BLOCKS bit 9, INDEPENDENT_128B_BLOCKS bit 20).
+// Readable: the layout the texture unit was measured to read right (independent 64B blocks, 64B max compressed: GT7,
+// Ghost of Yotei, 0x80208); others (Hollow Knight: Silksong's 256B blocks, not independent, 0x48) showed colour noise
+// through the copy pass and the import. Importable: a layout the DCC import modifiers describe (256B max uncompressed,
+// as RADV's descriptors always use).
+inline bool DisplayDccTextureReadable(uint32_t control) {
+	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) == 0u && (control & (1u << 9u)) != 0 &&
+	       (control & (1u << 20u)) == 0;
+}
+inline bool DisplayDccImportable(uint32_t control) {
+	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) <= 2u;
+}
+// The presenter shows such buffers through the DCC import with the CB's decompress (KYTY_PRESENT_DCC_IMPORT 1 or 3, the
+// carve's conditions, and a driver that offers every layout: patch 0008 with the decompress). Where it does not, the
+// translator draws video-out buffers whose layout is not readable without DCC (nativePm4.cpp, fix_display_dcc).
+// SetDisplayDccDecompressImport / DisplayDccDecompressImport: nativePm4.h.
+// KYTY_PRESENT_DCC_COMPARE set (with the native GEM primary path): DCC display buffers are carved at registration.
+bool DccCompareCarveWanted();
+// The presenter's device offers the DCC import modifier (vulkanWindow.cpp, once after device creation). Until it is set,
+// and when it is false, DccCompareCarveWanted is false: no carve and no whole-block plain copies.
+void SetDccImportDriverOffered(bool offered);
+// The driver also offers every layout's modifier, with the CB's decompress for the unreadable ones (vulkanWindow.cpp).
+void SetDccDecompressDriverOffered(bool offered);
+// KYTY_PRESENT_DCC_IMPORT: the presenter showed the buffer whose plain copy is `plain` through its DCC import with
+// metadata `dcc` (ok), or could not (!ok, the copy pass comes back). True when that changed the buffer's state.
+bool ShadowDisplayImported(uint64_t plain, uint64_t dcc, bool ok);
+// The presenter cannot show the video-out buffer at `addr` (the buffer or its plain copy) through its DCC import, for
+// as long as it stays registered: its carve was refused at registration (amdgpu.bc250_dynamic_uma turns VRAM requests
+// into GTT ones, see ImportCarveGtt), the driver does not offer its layout's modifier, its pixels or metadata are not
+// one dma-buf piece, or the import failed. A DCC layout the texture unit does not read is then drawn without DCC
+// (fix_display_dcc) and its copy reads it plain; a readable one keeps its DCC, which the copy pass reads. Said once
+// per buffer, with `why`.
+void ShadowDisplayNoImport(uint64_t addr, const char* why);
+// KYTY_PRESENT_DCC_IMPORT=3 (with the conditions of DccCompareCarveWanted): as =1, and a plain buffer's RAM is given
+// back (GemBacking::DemoteGuestRange, data dropped) once every flip of it has gone through the import for
+// kReleaseAfter flips; an import that fails later brings it back (zeros) before the copy pass comes back.
+bool DccImportFreesPlain();
+// KYTY_PRESENT_DCC_IMPORT=3: the inodes of the exported buffers a plain copy given back lay in, since the last call.
+// The presenter drops its imports of them (DisplaySource::Forget): an import keeps the buffer alive.
+void ShadowTakeReleasedDmabufs(std::vector<uint64_t>& out);
+// GEM backing's block size (16 MiB unless KYTY_NATIVE_GPU_BLOCK_MIB).
+uint64_t ShadowGemBlockSize();
+// KYTY_PRESENT_TILED_IMPORT and KYTY_PRESENT_DCC_IMPORT as every reader sees them: the variable's value, or the code
+// default when it is unset or empty. Defaults since 2026-12-17: tiled import "1" (on), DCC import "3" (on, plain
+// copies given back); "0" (or any value the readers do not know) turns a switch off. The DCC import needs a driver
+// that offers the modifier (patched RADV, RADV_BC250_KYTY_DCC_IMPORT=1); without one it does nothing.
+const char* PresentTiledImportSetting();
+const char* PresentDccImportSetting();
+// The GEM backing offset of guest address `vaddr` (false when it is not in the backing).
+bool ShadowBackingOffsetOf(uint64_t vaddr, uint64_t* offset);
 
 // Direct scan-out flips (KYTY_DIRECT_PRESENT=1; off unless set, for now). On the PS5 a flip does no GPU
 // work: the title's release has written the frame, and the kernel queues the buffer itself to the display
@@ -162,6 +251,12 @@ struct NativeDisplayBuffer {
 // Vulkan), when DirectPresentWanted() is false or the carve is refused. Never takes the native path's lock
 // and never waits for the GPU; takes tens of milliseconds.
 bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer* out);
+// KYTY_PRESENT_TILED_IMPORT=1 (read once; on by default since 2026-12-17, =0 off): a display buffer being registered that direct presentation
+// did not carve is carved the same way (GemBacking::CarveGuestRange: one VRAM buffer at the same guest addresses,
+// within KYTY_DIRECT_PRESENT_VRAM_MIB), so the presenter can import it as one tiled Vulkan image (swapchain.cpp,
+// TiledImports). Needs GEM + primary mode. False when off or refused; the buffer then stays as it was.
+bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size);
+bool TiledImportCarveWanted();
 // sceVideoOutUnregisterBuffers / close: [addr, addr + size) is no longer a registered display buffer. Its
 // carve stays (and keeps the data), to be reused if the range is registered again. Any thread.
 void ShadowReleaseDisplayBuffer(uint64_t addr, uint64_t size);
@@ -181,8 +276,11 @@ void ShadowSetTessellationRings(uint64_t tf_ring_base, uint32_t tf_ring_bytes, u
 void ShadowFlipStats(double present_seconds);
 // KYTY_NATIVE_GPU_FLIP_TRACE: the title has just submitted a DCB (agc), before the pipeline takes it.
 void ShadowNoteDcbSubmit();
-// (#62, txjc) Presentation is about to queue a short Vulkan copy on the gfx ring the title's chain runs on: with
-// KYTY_NATIVE_GPU_STREAM_YIELD=1 (and stream slices possible) the chain ends at its next chunk boundary.
+// The title set a REWIND valid (AgcRewindPatchSetRewindState): the worker waiting for it looks at once.
+void ShadowRewindSet(const uint32_t* cmd);
+// Lock-free hint from presentation (FlipQueue::Prepare / Presenter::Present) that a short Vulkan
+// present CS is about to be queued on gfx_0.0.0: lets an open native stream end cleanly at the
+// next chunk boundary instead of trapping the present copy behind the rest of the frame.
 void ShadowYieldGfxRing();
 
 // Stops the title's native GPU work where it stands before the process goes (the game menu's exit,
@@ -191,21 +289,12 @@ void ShadowYieldGfxRing();
 // that follows takes the BC-250 down. Once; `why` goes to the log.
 void ShadowStopGpu(const char* why);
 
-// True in primary mode with native async compute: Kyty then skips its own dispatches of ACBs too.
-bool NativeAsyncCompute();
-
-// While shadow submission is active, each guest DCB has already run natively before Kyty records
-// it, so at a flip the guest's display surface in guest memory holds the native result. When this
-// returns true the presenter re-reads that surface from guest memory instead of showing Kyty's own
-// Vulkan copy, i.e. the screen shows the native frame. F9 toggles it; KYTY_NATIVE_GPU_SHOW=1 starts
-// with it on. Always false when shadow submission is off or has disabled itself.
+// Whether the native path runs, so that a flip's display surface in guest memory is its GPU work's result. False before the
+// first command buffer and after the path has ended (exit, exec, a GPU failure).
 bool ShadowShowsNativeFrames();
-void ShadowToggleNativeFrames();
 
-// Primary mode (KYTY_NATIVE_GPU_PRIMARY=1, implies shadow submission and showing native frames):
-// the native path renders and Kyty's command processor still runs every DCB for synchronization,
-// labels and flips, but skips its own Vulkan draws and DCB dispatches. Returns false whenever the
-// native path is not active, e.g. after it disabled itself, so Kyty falls back to rendering.
+// Whether the native path runs the title's command buffers at this moment (KYTY_NATIVE_GPU_PRIMARY, always set for a title).
+// Kyty's command processor walks every buffer as well, for its waits, labels and flips.
 // KYTY_NATIVE_GPU_NULL=1 makes it true with nothing rendering at all, for CPU-side measurements.
 bool PrimaryRendering();
 // KYTY_NATIVE_GPU_LOD_STATS=1: the native path runs GET_LOD_STATS, so Kyty must not fill the buffer.
@@ -250,19 +339,13 @@ void CmdTrapHleRecord(uint32_t ps, uint32_t kind, uint64_t table, const uint32_t
 // listed in KYTY_NATIVE_GPU_DUMP_FLIPS ("300,600" or a range "300-2000/10"), writes to
 // KYTY_NATIVE_GPU_DUMP_DIR (default "."):
 //   flip_<n>.native.raw  the guest bytes as the native path rendered them,
-//   flip_<n>.vulkan.raw  the same surface after `download_region` wrote Kyty's Vulkan copy back
-//                        (shadow mode only; skipped in primary mode, where Kyty draws nothing),
 //   flip_<n>.txt         the layout, the flip's interrupt context and the frame it shows (flips reserved before it),
 //   flip_<n>.draws.txt   the draws and dispatches of that frame (KYTY_NATIVE_GPU_CTL), whenever it is shown,
-//   flip_<n>.rts.txt     every color target bound since the previous flip, native vs Vulkan
-//                        (differing bytes), with flip_<n>.rt_<addr>.{native,vulkan}.raw for those
-//                        that differ (shadow mode only).
-// tools/bc250-frame-diff compares the pairs. `download_region(addr, size)` writes Kyty's Vulkan copy
-// of guest range [addr, addr + size) back into guest memory and returns how many images it wrote.
+//   flip_<n>.rts.txt     every color target bound since the previous flip, with flip_<n>.rt_<addr>.native.raw for each
+//                        (KYTY_NATIVE_GPU_DUMP_RTS).
 // `flip_ctx`: the interrupt context a command buffer raises the flip with (its draws are that frame's).
 void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t height,
-                  uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx,
-                  const std::function<uint32_t(uint64_t, uint64_t)>& download_region);
+                  uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx);
 
 } // namespace Libs::Graphics::NativeGpu
 

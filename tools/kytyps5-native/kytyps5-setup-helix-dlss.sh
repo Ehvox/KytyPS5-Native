@@ -36,13 +36,15 @@ fail() {
 	status failed -1 "Could not set up HLX DLSS: $1" "The game starts now with FSR. The next start tries again."
 	exit 1
 }
-cleanup() { [ -n "$shim" ] && rm -rf -- "$shim"; return 0; }
+cleanup() { [ -n "$shim" ] && rm -rf -- "$shim"; [ -n "$STATUS" ] && rm -f -- "$STATUS.pid"; return 0; }
 trap cleanup EXIT
 
 if [ "${1:-}" = --auto ]; then
 	AUTO=1
 	shift
 	if [ "${1:-}" = --status ]; then STATUS=$2; shift 2; fi
+	# (who runs: Kyty's menu and the Decky plugin show and stop a set-up either of them started)
+	[ -n "$STATUS" ] && echo $$ > "$STATUS.pid"
 	mkdir -p "$SHARE/hlx/logs"
 	LOGF=$SHARE/hlx/logs/helix-dlss-setup.log
 	touch "$LOGF"
@@ -151,7 +153,7 @@ else
 	# \r updates) go to the log and, as percent and text, to the progress screen.
 	PATH="$shim:$PATH" PYTHONUNBUFFERED=1 env "${VKENV[@]}" timeout "$([ $VULKAN = 1 ] && echo 120m || echo 45m)" \
 		"$REL/helixsr-setup.sh" --no-fg "$@" 2>&1 |
-		STATUS=$STATUS TITLE=$TITLE NOTE=$NOTE python3 -u -c '
+		{ STATUS=$STATUS TITLE=$TITLE NOTE=$NOTE python3 -u -c '
 import os, re, sys
 status, title, note = os.environ.get("STATUS"), os.environ["TITLE"], os.environ["NOTE"]
 bar = re.compile(r"\[[#-]+\]\s+(\d+)%\s+\S+\s+(.*)$")
@@ -173,11 +175,13 @@ while True:
         line = line.removeprefix("[helixsr-setup]").strip()
         m = bar.search(line)
         if m:
-            percent = max(percent, int(m.group(1)))
-            write(percent, m.group(2).strip()[:90] or "Building...")
+            text = m.group(2).strip()
+            if not text.startswith("download"):  # (not the bar of the download itself, 100 % at its end)
+                percent = max(percent, int(m.group(1)))
+            write(percent, text[:90] or "Building...")
         elif line.startswith(("downloading", "using", "shader compiler", "python", "done")):
             write(percent, line[:90])
-' || true
+' || { echo "The progress reader stopped: the build goes on without progress." >&2; cat; }; } || true
 fi
 
 # The ZIP's helixsr.dll holds only code; the built one carries the network (several times larger).

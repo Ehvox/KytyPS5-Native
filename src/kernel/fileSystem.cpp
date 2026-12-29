@@ -6,6 +6,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/liveFlags.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -13,6 +14,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "loader/padGlyphs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -41,6 +44,79 @@ enum class SpecialFile {
 	Random,
 };
 
+// One overlay (MountOverlay in fileSystem.h): built once, never changed afterwards.
+struct Overlay {
+	struct Entry {
+		std::string           key; // path below the mount point: ASCII lower case, '/' between components
+		std::string           rel; // the same path as the overlay folder spells it
+		std::filesystem::path host;
+		bool                  is_file;
+		bool                  only; // the mounted folder or archive has nothing at this path
+	};
+
+	static std::string Key(std::string_view rel) {
+		while (!rel.empty() && rel.front() == '/') {
+			rel.remove_prefix(1);
+		}
+		while (!rel.empty() && rel.back() == '/') {
+			rel.remove_suffix(1);
+		}
+		std::string key(rel);
+		for (auto& c: key) {
+			if (c >= 'A' && c <= 'Z') {
+				c = static_cast<char>(c + ('a' - 'A'));
+			}
+		}
+		return key;
+	}
+
+	[[nodiscard]] const Entry* Find(const std::string& key) const {
+		const auto it = std::lower_bound(entries.begin(), entries.end(), key,
+		                                 [](const Entry& e, const std::string& k) { return e.key < k; });
+		return it != entries.end() && it->key == key ? &*it : nullptr;
+	}
+
+	// Adds the overlay's own names in the directory `key` to a listing of the mounted directory.
+	void AddChildren(const std::string& key, std::vector<Common::File::DirEntry>* list) const {
+		const std::string prefix = key.empty() ? std::string() : key + "/";
+		auto              it     = std::lower_bound(entries.begin(), entries.end(), prefix,
+		                                            [](const Entry& e, const std::string& k) { return e.key < k; });
+		for (; it != entries.end() && it->key.starts_with(prefix); ++it) {
+			const std::string_view name_key = std::string_view(it->key).substr(prefix.size());
+			if (name_key.empty() || name_key.find('/') != std::string_view::npos) {
+				continue;
+			}
+			const bool listed = std::ranges::any_of(
+			    *list, [&](const Common::File::DirEntry& d) { return Key(d.name) == name_key; });
+			if (!listed) {
+				list->push_back({it->rel.substr(it->rel.size() - name_key.size()), it->is_file});
+			}
+		}
+	}
+
+	std::vector<Entry> entries; // sorted by key, keys unique
+};
+
+// What may still be written below one mount (MountDevLog). Written bytes count, not the files' size: a file written over and over, or
+// deleted and written again, is disk traffic all the same. So does the room a file grows by without a write (truncated longer, or written
+// behind its end): not every file system keeps that as a hole.
+struct WriteBudget {
+	explicit WriteBudget(uint64_t bytes): left(bytes) {}
+
+	// All of a write or nothing, as a full disk refuses it.
+	bool Take(uint64_t bytes) {
+		auto now = left.load(std::memory_order_relaxed);
+		do {
+			if (bytes > now) {
+				return false;
+			}
+		} while (!left.compare_exchange_weak(now, now - bytes, std::memory_order_relaxed));
+		return true;
+	}
+
+	std::atomic<uint64_t> left;
+};
+
 class MountPoints {
 public:
 	struct MountPair {
@@ -48,6 +124,8 @@ public:
 		std::string           point;
 		std::shared_ptr<Common::ArchiveReader> archive;
 		bool                                   read_only;
+		std::shared_ptr<const Overlay>         overlay;
+		std::shared_ptr<WriteBudget>           budget;
 	};
 
 	MountPoints() { EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread()); }
@@ -55,8 +133,15 @@ public:
 
 	KYTY_CLASS_NO_COPY(MountPoints);
 
-	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only);
+	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only,
+	           std::shared_ptr<WriteBudget> budget = nullptr);
 	void Umount(const std::string& folder_or_point);
+	// What may still be written to a file the guest named; nullptr: its mount has no bound.
+	[[nodiscard]] std::shared_ptr<WriteBudget> Budget(const std::string& mounted_name);
+	OverlayResult MountOverlay(const std::filesystem::path& folder, const std::string& point);
+	// The listing of a directory the guest named, with what an overlay of its mount adds.
+	[[nodiscard]] std::vector<Common::File::DirEntry> DirEntries(const std::string&           mounted_name,
+	                                                             const std::filesystem::path& real_name);
 
 	[[nodiscard]] std::filesystem::path ResolvePath(const std::string& mounted_name,
 	                                                bool*              read_only = nullptr);
@@ -82,6 +167,7 @@ struct File {
 	Common::Mutex                       mutex;
 	std::vector<uint8_t>                dirents;
 	uint64_t                            dents_offset;
+	std::shared_ptr<WriteBudget>        budget;
 };
 
 class FileDescriptors {
@@ -185,7 +271,6 @@ static uint64_t ReadDirectory(File* file, void* buf, uint64_t count) {
 	    file->dents_offset < file->dirents.size() ? file->dirents.size() - file->dents_offset : 0;
 	const auto bytes = std::min(count, remaining);
 	if (bytes != 0) {
-		Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf), bytes);
 		memcpy(buf, file->dirents.data() + file->dents_offset, bytes);
 		file->dents_offset += bytes;
 	}
@@ -277,7 +362,7 @@ void FileDescriptors::CloseAll() {
 }
 
 void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point,
-                        bool read_only) {
+                        bool read_only, std::shared_ptr<WriteBudget> budget) {
 	Common::LockGuard lock(m_mutex);
 
 	auto point_str  = Common::FixDirectorySlash(point);
@@ -289,6 +374,7 @@ void MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 	p.point = point_str;
 	p.archive = Common::OpenArchive(folder);
 	p.read_only = read_only || Common::IsArchivePath(folder);
+	p.budget    = std::move(budget);
 
 	m_mount_pairs.push_back(std::move(p));
 }
@@ -315,6 +401,14 @@ static std::string NormalizeGuestPath(const std::string& mounted_name) {
 	                             [](char a, char b) { return a == '/' && b == '/'; }),
 	                 normalized.end());
 	return normalized;
+}
+
+std::shared_ptr<WriteBudget> MountPoints::Budget(const std::string& mounted_name) {
+	Common::LockGuard lock(m_mutex);
+
+	const auto mounted_path = Common::FixDirectorySlash(NormalizeGuestPath(mounted_name));
+	const auto it = std::ranges::find_if(m_mount_pairs, [&mounted_path](const MountPair& p) { return mounted_path.starts_with(p.point); });
+	return it != m_mount_pairs.end() ? it->budget : nullptr;
 }
 
 bool MountPoints::IsMountPoint(const std::string& point) {
@@ -380,6 +474,14 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name, 
 
 	const std::string normalized = NormalizeGuestPath(mounted_name);
 
+	// KYTY_PAD_GLYPHS: the game's loose prompt archive is the one the controller-glyph switch built (loader/padGlyphs.h)
+	if (const auto glyphs = Loader::PadGlyphs::Overlay(normalized); !glyphs.empty()) {
+		if (read_only != nullptr) {
+			*read_only = true;
+		}
+		return Common::PathFromUtf8(glyphs);
+	}
+
 	// Match the entire guest path so a mount root works with or without a trailing slash.
 	const auto mounted_path = Common::FixDirectorySlash(normalized);
 	const auto it           = std::find_if(
@@ -393,6 +495,16 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name, 
 		auto rel_path = Common::RemoveFirst(normalized, p.point.size());
 		while (rel_path.starts_with('/')) {
 			rel_path = Common::RemoveFirst(rel_path, 1);
+		}
+
+		if (p.overlay != nullptr) {
+			// A file of the overlay, or a folder only the overlay has; a folder both have stays the mounted one.
+			if (const auto* e = p.overlay->Find(Overlay::Key(rel_path)); e != nullptr && (e->is_file || e->only)) {
+				if (read_only != nullptr) {
+					*read_only = true;
+				}
+				return e->host;
+			}
 		}
 
 		const auto native_rel_path = Common::PathFromUtf8(rel_path);
@@ -412,6 +524,114 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name, 
 
 	// Unmounted guest paths must not fall through to the host filesystem.
 	return {};
+}
+
+OverlayResult MountPoints::MountOverlay(const std::filesystem::path& folder, const std::string& point) {
+	Common::LockGuard lock(m_mutex);
+
+	OverlayResult result;
+	const auto    point_str = Common::FixDirectorySlash(point);
+	const auto    pair      = std::find_if(m_mount_pairs.begin(), m_mount_pairs.end(),
+	                                       [&point_str](const MountPair& p) { return p.point == point_str; });
+	if (pair == m_mount_pairs.end()) {
+		result.error = "nothing is mounted at " + point;
+		return result;
+	}
+	std::error_code ec;
+	if (!std::filesystem::is_directory(folder, ec)) {
+		result.error = "no such folder";
+		return result;
+	}
+
+	auto   overlay = std::make_shared<Overlay>();
+	size_t seen    = 0;
+	std::filesystem::recursive_directory_iterator walk(folder, ec);
+	for (const std::filesystem::recursive_directory_iterator end; !ec && walk != end; walk.increment(ec)) {
+		if (++seen > OverlayMaxEntries) {
+			result.error = "more than " + std::to_string(OverlayMaxEntries) + " files and folders";
+			return result;
+		}
+		const auto&     host = walk->path();
+		const auto      rel  = Common::PathToGenericString(host.lexically_relative(folder));
+		std::error_code type_ec;
+		const bool      is_dir  = walk->is_directory(type_ec);
+		const bool      is_file = !is_dir && walk->is_regular_file(type_ec);
+		if (!is_dir && !is_file) {
+			result.skipped.push_back(rel + ": not a file or folder");
+			continue;
+		}
+		if (is_dir && walk->is_symlink(type_ec)) {
+			result.skipped.push_back(rel + ": a link to a folder is not followed");
+			continue;
+		}
+		auto mounted = pair->dir / Common::PathFromUtf8(rel);
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+		if (!Common::IsArchivePath(pair->dir)) {
+			mounted = ResolvePathIgnoringCase(mounted);
+		}
+#endif
+		const auto info = Common::File::GetInfo(mounted);
+		if (info && info->is_file != is_file) {
+			result.skipped.push_back(rel + (is_file ? ": the game has a folder of this name" : ": the game has a file of this name"));
+			if (is_dir) {
+				walk.disable_recursion_pending();
+			}
+			continue;
+		}
+		overlay->entries.push_back({Overlay::Key(rel), rel, host, is_file, !info});
+	}
+	if (ec) {
+		result.error = "cannot read the folder: " + ec.message();
+		return result;
+	}
+
+	auto& entries = overlay->entries;
+	std::sort(entries.begin(), entries.end(), [](const Overlay::Entry& a, const Overlay::Entry& b) {
+		return a.key != b.key ? a.key < b.key : a.rel < b.rel;
+	});
+	// Two names that differ only in case are one name to the guest: the first is kept.
+	for (size_t i = 1; i < entries.size();) {
+		if (entries[i].key == entries[i - 1].key) {
+			result.skipped.push_back(entries[i].rel + ": differs from " + entries[i - 1].rel + " only in case");
+			entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
+		} else {
+			i++;
+		}
+	}
+	for (const auto& e: entries) {
+		if (e.is_file) {
+			result.files.push_back({e.rel, Common::File::Size(e.host), !e.only});
+		}
+	}
+	entries.shrink_to_fit();
+	pair->overlay  = std::move(overlay);
+	result.applied = true;
+	return result;
+}
+
+std::vector<Common::File::DirEntry> MountPoints::DirEntries(const std::string&           mounted_name,
+                                                            const std::filesystem::path& real_name) {
+	Common::LockGuard lock(m_mutex);
+
+	const std::string normalized   = NormalizeGuestPath(mounted_name);
+	const auto        mounted_path = Common::FixDirectorySlash(normalized);
+	const auto        it           = std::find_if(
+	    m_mount_pairs.begin(), m_mount_pairs.end(),
+	    [&mounted_path](const MountPair& p) { return mounted_path.starts_with(p.point); });
+	if (it == m_mount_pairs.end() || it->overlay == nullptr) {
+		return Common::File::GetDirEntries(real_name);
+	}
+	const auto  key = Overlay::Key(Common::RemoveFirst(normalized, std::min(normalized.size(), it->point.size())));
+	const auto* e   = it->overlay->Find(key);
+	// A folder only the overlay has is listed from the table alone, so that what was left out at the scan stays out.
+	const bool only_overlay = e != nullptr && !e->is_file && e->only;
+	auto entries = only_overlay ? std::vector<Common::File::DirEntry>() : Common::File::GetDirEntries(real_name);
+	if (only_overlay && !Common::IsArchivePath(it->dir)) {
+		// As a host folder lists itself; an archive's folders have neither.
+		entries = {{".", false}, {"..", false}};
+	}
+	it->overlay->AddChildren(key, &entries);
+	return entries;
 }
 
 void Initialize() {
@@ -438,9 +658,23 @@ void Mount(const std::filesystem::path& folder, const std::string& point, bool r
 	g_mount_points->Mount(folder, point, read_only);
 }
 
+bool MountDevLog(const std::filesystem::path& folder, uint64_t max_bytes) {
+	std::error_code error;
+	std::filesystem::remove_all(folder, error); // (a link is removed, not what it leads to)
+	if (error || !std::filesystem::create_directories(folder, error)) {
+		return false;
+	}
+	g_mount_points->Mount(folder, "/devlog/app", false, std::make_shared<WriteBudget>(max_bytes));
+	return true;
+}
+
 void Umount(const std::string& folder_or_point) {
 
 	g_mount_points->Umount(folder_or_point);
+}
+
+OverlayResult MountOverlay(const std::filesystem::path& folder, const std::string& point) {
+	return g_mount_points->MountOverlay(folder, point);
 }
 
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
@@ -481,6 +715,24 @@ static void LogMissing(const char* what, const char* guest_path,
 	}
 }
 
+// Whether a mount still takes this many bytes; ENOSPC for the title when not.
+static bool TakeBudget(WriteBudget* budget, uint64_t bytes, const std::string& name) {
+	if (budget == nullptr || budget->Take(bytes)) {
+		return true;
+	}
+	Common::Live::StatOnce("write-budget", ("[file] the title's log folder has had all it may be written in one run: no space for " + name).c_str());
+	return false;
+}
+
+// The same for a write at an offset, with the gap it leaves behind the file's end. Under the file's mutex.
+static bool TakeWriteBudget(File& file, uint64_t offset, uint64_t bytes) {
+	if (file.budget == nullptr) {
+		return true;
+	}
+	const uint64_t size = file.f.Size();
+	return TakeBudget(file.budget.get(), bytes + (offset > size && bytes != 0 ? offset - size : 0), file.name);
+}
+
 bool IsOpenDescriptor(int d) {
 	const auto* file = g_files->GetFile(d);
 	return file != nullptr && file->opened;
@@ -491,7 +743,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	PRINT_NAME();
 
 	if (path == nullptr) {
-		return KERNEL_ERROR_EINVAL;
+		return KERNEL_ERROR_EFAULT;
 	}
 
 	auto flags_u = static_cast<uint32_t>(flags);
@@ -596,9 +848,19 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 			return KERNEL_ERROR_ENOTDIR;
 		}
 
-		EXIT_NOT_IMPLEMENTED(rw_mode != Common::File::Mode::Read);
+		// A directory opened for writing is EISDIR on the PS5 (FreeBSD open(2)), not a reason to stop. GT7
+		// saving a livery creates /download0/APP_DATA/style/<id>, opens that path O_WRONLY|O_CREAT|O_TRUNC,
+		// takes the error and writes the livery files into the folder.
+		if (rw_mode != Common::File::Mode::Read) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				std::fprintf(stderr, "kernel: open of directory %s for writing (flags 0x%x): EISDIR\n", path, flags);
+			}
+			g_files->DeleteDescriptor(descriptor);
+			return KERNEL_ERROR_EISDIR;
+		}
 
-		const auto entries = Common::File::GetDirEntries(file->real_name);
+		const auto entries = g_mount_points->DirEntries(file->name, file->real_name);
 		file->dirents      = PackDirents(entries);
 		file->dents_offset = 0;
 		file->directory    = true;
@@ -640,15 +902,24 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		}
 	}
 
+	if (file->writable) {
+		file->budget = g_mount_points->Budget(file->name);
+	}
+
 	file->opened = true;
 	return descriptor;
+}
+
+// The standard streams, 0 to 2, are not the title's to use; below them there is no descriptor.
+static int ReservedDescriptorError(int d) {
+	return d < 0 ? KERNEL_ERROR_EBADF : KERNEL_ERROR_EPERM;
 }
 
 int KYTY_SYSV_ABI KernelClose(int d) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (::Libs::Network::Net::IsSocket(d)) {
@@ -702,7 +973,7 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -745,11 +1016,6 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	file->mutex.Lock();
 
 	bool       is_invalid = file->f.IsInvalid();
-	const auto pos        = file->f.Tell();
-	const auto file_size  = file->f.Size();
-	const auto remaining  = pos < file_size ? file_size - pos : 0;
-	Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
-	                         std::min<uint64_t>(nbytes, remaining));
 	uint32_t bytes_read = 0;
 	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
@@ -809,6 +1075,11 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 
 	file->mutex.Lock();
 
+	if (!TakeWriteBudget(*file, file->append ? 0 : file->f.Tell(), nbytes)) {
+		file->mutex.Unlock();
+		return KERNEL_ERROR_ENOSPC;
+	}
+
 	bool     is_invalid    = file->f.IsInvalid();
 	uint32_t bytes_written = 0;
 	if (file->append) {
@@ -836,7 +1107,7 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -873,10 +1144,6 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	bool       is_invalid = file->f.IsInvalid();
 	auto       pos        = file->f.Tell();
 	const auto file_size  = file->f.Size();
-	const auto remaining =
-	    static_cast<uint64_t>(offset) < file_size ? file_size - static_cast<uint64_t>(offset) : 0;
-	Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
-	                         std::min<uint64_t>(nbytes, remaining));
 	uint32_t bytes_read = 0;
 	file->f.Seek(offset);
 	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
@@ -953,8 +1220,6 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 	if (file->special == SpecialFile::Random) {
 		for (const auto& buffer: buffers) {
 			if (buffer.iov_len != 0) {
-				Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buffer.iov_base),
-				                         buffer.iov_len);
 				FillRandomBuffer(buffer.iov_base, buffer.iov_len);
 			}
 		}
@@ -979,7 +1244,6 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 			continue;
 		}
 		const auto count = static_cast<uint32_t>(std::min<uint64_t>(buffer.iov_len, remaining));
-		Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buffer.iov_base), count);
 		uint32_t bytes = 0;
 		file->f.Read(buffer.iov_base, count, &bytes);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes);
@@ -1001,7 +1265,7 @@ int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (buf == nullptr) {
@@ -1026,6 +1290,11 @@ int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_
 	EXIT_NOT_IMPLEMENTED(nbytes > UINT_MAX);
 
 	file->mutex.Lock();
+
+	if (!TakeWriteBudget(*file, file->append ? 0 : static_cast<uint64_t>(offset), nbytes)) {
+		file->mutex.Unlock();
+		return KERNEL_ERROR_ENOSPC;
+	}
 
 	bool     is_invalid    = file->f.IsInvalid();
 	auto     pos           = file->f.Tell();
@@ -1081,6 +1350,9 @@ static int64_t Writev(int d, const KernelIovec* iov, int iovcnt, std::optional<i
 	}
 	if (file->f.IsInvalid()) {
 		return KERNEL_ERROR_EIO;
+	}
+	if (!TakeWriteBudget(*file, file->append ? 0 : static_cast<uint64_t>(offset.value_or(static_cast<int64_t>(file->f.Tell()))), total)) {
+		return KERNEL_ERROR_ENOSPC;
 	}
 
 	const auto position = file->f.Tell();
@@ -1211,7 +1483,7 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 	}
 
 	const auto real_name = g_mount_points->ResolvePath(path);
-	const int  result    = StatHostPath(real_name, sb);
+	const int  result    = StatHostPath(real_name, sb, path);
 	if (result == KERNEL_ERROR_ENOENT) {
 		LogMissing("stat", path, real_name);
 	} else {
@@ -1220,7 +1492,7 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 	return result;
 }
 
-int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
+int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb, const char* guest_path) {
 	const auto info = Common::File::GetInfo(real_file_name);
 	if (!info) {
 		LOGF("\t file not found\n");
@@ -1232,7 +1504,10 @@ int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
 	FileStat stat {};
 	stat.st_mode = 0000777u | (is_dir ? 0040000u : 0100000u);
 	const uint64_t size =
-	    is_dir ? PackDirents(Common::File::GetDirEntries(real_file_name)).size() : info->size;
+	    !is_dir ? info->size
+	            : PackDirents(guest_path != nullptr ? g_mount_points->DirEntries(guest_path, real_file_name)
+	                                                : Common::File::GetDirEntries(real_file_name))
+	                  .size();
 	SetStatSize(&stat, size, is_dir);
 	SetStatTimes(&stat, is_dir ? std::nullopt : Common::File::GetTimes(real_file_name));
 	*sb = stat;
@@ -1244,7 +1519,7 @@ int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
-		return KERNEL_ERROR_EPERM;
+		return ReservedDescriptorError(d);
 	}
 
 	if (sb == nullptr) {
@@ -1339,6 +1614,11 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 			return KERNEL_ERROR_EISDIR;
 		}
 		if (std::filesystem::is_regular_file(status)) {
+			const auto size = std::filesystem::file_size(real_name, error);
+			if (!error && static_cast<uint64_t>(length) > size &&
+			    !TakeBudget(g_mount_points->Budget(path).get(), static_cast<uint64_t>(length) - size, path)) {
+				return KERNEL_ERROR_ENOSPC;
+			}
 			std::filesystem::resize_file(real_name, static_cast<uint64_t>(length), error);
 		}
 	}
@@ -1391,7 +1671,16 @@ int KYTY_SYSV_ABI KernelFtruncate(int d, int64_t length) {
 
 	Common::LockGuard lock(file->mutex);
 
-	if (file->f.IsInvalid() || !file->f.Truncate(static_cast<uint64_t>(length))) {
+	if (file->f.IsInvalid()) {
+		return KERNEL_ERROR_EIO;
+	}
+	if (file->budget != nullptr) {
+		const uint64_t size = file->f.Size();
+		if (static_cast<uint64_t>(length) > size && !TakeBudget(file->budget.get(), static_cast<uint64_t>(length) - size, file->name)) {
+			return KERNEL_ERROR_ENOSPC;
+		}
+	}
+	if (!file->f.Truncate(static_cast<uint64_t>(length))) {
 		return KERNEL_ERROR_EIO;
 	}
 

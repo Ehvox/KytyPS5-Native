@@ -1,6 +1,6 @@
 {
   "schema": "kyty-upscaler-profile",
-  "schema_version": 2,
+  "schema_version": 3,
   "scanner_version": "1.1.0",
   "scanned_at": "2026-11-28T10:15:54+00:00",
   "game_executed": false,
@@ -8,7 +8,7 @@
   "game": {
     "title_id": "PPSA01341",
     "version": "01.007.000",
-    "name": "Demon's Souls",
+    "name": "",
     "sha256": "d499226cdc4b074eb8ec72ac03ad469bb80f48e580164c08157e6fd0c608c2c5",
     "executable_bytes": "0x2b9a033",
     "location": {
@@ -16,8 +16,16 @@
     },
     "stamp": "45719603|1793449281144566900",
     "attribute3": "0x400000",
-    "ps5_pro_enhanced": true
+    "ps5_pro_enhanced": true,
+    "title_ids": [
+      "PPSA01341",
+      "PPSA01342"
+    ],
+    "untested_title_ids": [
+      "PPSA01342"
+    ]
   },
+  "note": "PPSA01342 (EU) added 2026-12-18 to title_ids without a check here (gaps.md G29; the user's decision 'Ship untested, marked'): no EU copy was hashed or run, so whether its 01.007.000 executable is this build is not known. Kyty's fingerprint and runtime checks refuse a different executable (the game then keeps its own TAA). The menu and Decky mark the upscaler and FSR 3 options 'Not checked on this game yet' (untested_title_ids). Checked on PPSA01341 only.",
   "imports": {
     "count": 1180,
     "libraries": [
@@ -99,7 +107,7 @@
     {
       "family": "psml",
       "abi": "psml_legacy_r2",
-      "abi_source": "Demon's Souls 1.007 historical dispatch capture (pssrInputContract.h) + Codex static check",
+      "abi_source": "01.007 historical dispatch capture (pssrInputContract.h) + Codex static check",
       "entry": {
         "kind": "import",
         "nid": "94iBp3KvIuI",
@@ -442,7 +450,10 @@
             0,
             0,
             64
-          ]
+          ],
+          "table_bytes": 16,
+          "constants_bytes": 96,
+          "inverse_size": true
         }
       },
       "discovery": "tools/upscaler-scan/kyty_upscaler_scan/discovered/d499226cdc4b074eb8ec72ac03ad469bb80f48e580164c08157e6fd0c608c2c5.json",
@@ -569,25 +580,39 @@
           0,
           64
         ],
-        "ui": [
-          0,
-          0,
-          32
-        ],
         "encoding": "srgb_a2b10g10r10"
       },
       "display_mirror_x": true,
       "upscale_composite": {
         "kind": "scene_ui_bicubic_v1",
-        "shader_hash": "2d23dad5f93f9b1c",
+        "shader_hash": "7246df104788f9d0",
         "scene": [
           0,
           0,
           64
-        ]
+        ],
+        "table_bytes": 16,
+        "constants_bytes": 96,
+        "inverse_size": true,
+        "hdr": {
+          "shader_hash": "2d23dad5f93f9b1c",
+          "scene_format": 71,
+          "display_referred": false,
+          "note": "The final 4K draw with HDR output (its code encodes for HDR10): the same scene and tables as the SDR one. Pass captures of 2026-12-12 (HDR) and 2026-12-27 (both)."
+        },
+        "effects_pass": {
+          "shader_hash": "d57d98c5c1ae34b3",
+          "scene": [
+            0,
+            8,
+            192
+          ],
+          "root_bytes": 24,
+          "table_bytes": 416,
+          "note": "The 4-vertex draw that puts the scene, the glow (+0xe0, half size) and the motion blur (+0x180) together, 11 passes after the TAA, in SDR and HDR alike; its target is the scene of the last pass. Read from its code and the captures of 2026-12-27: +0xc0 of the table is the TAA's output (1920x1080, format 71); the furthest thing it loads from it ends at 0x1a0; of the table of pointers it reads +0x0, +0x8 (that table) and +0x10 (samplers)."
+        }
       },
-      "upscale_composite_note": "shader_hash 2d23dad5f93f9b1c: the final 4K draw on dev ef8939d62 at fixed:1080 (pass capture 2026-12-12 13:41); discovery had 7246df104788f9d0"
-    },
-    "sha256": "d499226cdc4b074eb8ec72ac03ad469bb80f48e580164c08157e6fd0c608c2c5"
+      "upscale_composite_note": "shader_hash 7246df104788f9d0: the final 4K draw with SDR output at a render size below 4K (pass capture of 2026-12-27 at 1920x1080; its scene descriptor is where the HDR one has it). Until 2026-12-27 this named the HDR one, so in SDR no last pass was ever seen."
+    }
   }
 }

@@ -1,4 +1,7 @@
+#include "libs/ambisonicsDecoder.h"
 #include "libs/audio.h"
+#include "libs/audioCounts.h"
+#include "libs/audioHeadphones.h"
 #include "libs/audio_internal.h"
 #include "libs/errno.h"
 #include "libs/padPorts.h"
@@ -15,7 +18,9 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -38,7 +43,10 @@ bool                              g_block_outputs = false;
 std::vector<int>                  g_blocked_output;
 std::atomic_uint64_t              g_process_time {0};
 std::atomic_bool                  g_process_time_frozen {false};
-// Run the binary once without and once with KYTY_AUDIO2_PUSH_WAIT_SLOT=1.
+int                                             g_host_channels = 2; // DetectedOutputChannels
+bool                                            g_host_heights  = false; // HeightsAvailable
+std::vector<Libs::Audio::AudioInternal::Format> g_open_formats;
+// main runs everything without KYTY_AUDIO2_PUSH_WAIT_SLOT, then starts itself again with it.
 const bool g_push_wait_slot = [] {
 	const char* v = std::getenv("KYTY_AUDIO2_PUSH_WAIT_SLOT");
 	return v != nullptr && v[0] == '1' && v[1] == '\0';
@@ -558,6 +566,266 @@ void TestSynchronousPushLeavesFreeEntry() {
 	}
 }
 
+// KYTY_AUDIO_SPATIAL=1 or neuralx: a full third-order plane wave is loudest on
+// the speaker it comes from. With neuralx a sound above on one side is alike in
+// the front and back of that side, and one at ear level is not.
+void TestSpatialDecoder(bool neuralx) {
+	using namespace Libs::Audio::Ambisonics;
+	g_host_channels    = 8;
+	const auto context = CreateContext(1, 16);
+	auto       param   = MakeParam(0x100);
+	param.port_type    = 0x100;
+	std::array<AudioOut2::AudioOut2PortHandle, 16> ports {};
+	for (auto& port: ports) {
+		port = CreatePort(context, param);
+	}
+	struct Case {
+		double azimuth, elevation;
+		int    speaker;
+	};
+	std::vector<Case> cases {{0, 0, 2},    {30, 0, 0}, {-30, 0, 1}, {135, 0, 4},
+	                         {-135, 0, 5}, {90, 0, 6}, {-90, 0, 7}};
+	if (neuralx) {
+		cases.insert(cases.end(), {{70, 50, 0}, {-70, 50, 1}});
+	}
+	for (const auto& test: cases) {
+		const auto harmonics = Harmonics(Direction(test.azimuth, test.elevation));
+		std::vector<std::vector<float>> pcm(16);
+		for (uint32_t acn = 0; acn < 16; acn++) {
+			pcm[acn].assign(512, static_cast<float>(0.5 * harmonics[acn]));
+			const Pcm       input {pcm[acn].data()};
+			const float     gain    = 1.0f;
+			const uint32_t  channel = 64 + acn;
+			const Attribute attributes[] {{0, 0, &input, sizeof(input)},
+			                              {1, 0, &gain, sizeof(gain)},
+			                              {8, 0, &channel, sizeof(channel)}};
+			Check(AudioOut2::AudioOut2PortSetAttributes(ports[acn], AsAttribute(attributes), 3) ==
+			          OK,
+			      "spatial attributes could not be set");
+		}
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+		const auto output = PushPcm(context, 512 * 8 * sizeof(float));
+		Check(output.size() == 1, "spatial push did not output exactly once");
+		float g[8];
+		std::memcpy(g, output[0].data(), sizeof(g));
+		double power = 0;
+		for (int s = 0; s < 8; s++) {
+			power += g[s] * g[s] / 0.25;
+			Check(s == test.speaker || g[s] < g[test.speaker],
+			      "a sound is not loudest on its own speaker");
+			Check(g[s] > -0.02f, "a sound plays in anti-phase on a speaker");
+		}
+		if (neuralx) {
+			const float left  = g[0] * g[4] / 0.25f,
+			            right = g[1] * g[5] / 0.25f; // played alike in front and back
+			if (test.elevation == 0) {
+				// 0.12 at this order (less at higher ones); 0.23 without the lower edge
+				// of the height area
+				Check(left < 0.15f && right < 0.15f, "an ear-level sound would be lifted");
+			} else {
+				Check(std::max(left, right) > 0.25f && std::min(left, right) < 0.03f,
+				      "a height sound would not be lifted on its side");
+			}
+		}
+		Check(g[3] == 0.0f, "the LFE got a part of the scene");
+		Check(power > 0.6 && power < 1.4, "a sound's power depends too much on its direction");
+		// The first-order decoder gives a front or side speaker 0.31 to 0.38 of its own sound, this
+		// one 0.58 or more.
+		Check(test.speaker == 2 || g[test.speaker] * g[test.speaker] / 0.25 > 0.5 * power,
+		      "the scene was not decoded in full");
+	}
+	// A title may send no sound for its silent channels: the scene keeps its order, and the four
+	// channels left are decoded as before, not as a scene of the first order.
+	const auto table = MakeTable(neuralx ? Layout::NeuralX : Layout::Surround71, 3);
+	std::vector<std::vector<float>> some(4);
+	std::array<float, 8>            want {};
+	for (uint32_t acn = 0; acn < 4; acn++) {
+		const float sample = 0.1f * static_cast<float>(acn + 1);
+		some[acn].assign(512, sample);
+		SetPcm(ports[acn], some[acn].data());
+		for (size_t s = 0; s < 8; s++) {
+			want[s] += sample * table[acn][s];
+		}
+	}
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	const auto part = PushPcm(context, 512 * 8 * sizeof(float));
+	Check(part.size() == 1, "a scene with silent channels did not play");
+	std::array<float, 8> got {};
+	std::memcpy(got.data(), part[0].data(), sizeof(got));
+	for (size_t s = 0; s < 8; s++) {
+		Check(std::abs(got[s] - want[s]) < 1e-4f, "silent channels changed the decoder");
+	}
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Check(LiveDeviceCount() == 0, "spatial context leaked its output device");
+	g_host_channels = 2;
+}
+
+// The tables of Layout::NeuralX from the third order on: a height sound is alike in front and back of
+// its side, one at ear level is not. (Lower orders are too blurred for it.) No table has a part for
+// the LFE or a value that is not finite.
+void TestSpatialTables() {
+	using namespace Libs::Audio::Ambisonics;
+	for (const auto layout: {Layout::Surround71, Layout::NeuralX}) {
+		for (int order = 1; order <= MAX_ORDER; order++) {
+			const auto table = MakeTable(layout, order);
+			for (const auto& row: table) {
+				Check(row[3] == 0.0f && std::all_of(row.begin(), row.end(), [](float v) { return std::isfinite(v); }),
+				      "a decoder table feeds the LFE or is not finite");
+			}
+			if (layout == Layout::Surround71 || order < 3) {
+				continue;
+			}
+			const auto alike = [&table, order](double azimuth, double elevation) { // front times back of the left side
+				const auto harmonics = Harmonics(Direction(azimuth, elevation));
+				double     front     = 0;
+				double     back      = 0;
+				for (int acn = 0; acn < (order + 1) * (order + 1); acn++) {
+					front += table[acn][0] * harmonics[acn];
+					back += table[acn][4] * harmonics[acn];
+				}
+				return front * back;
+			};
+			for (const double azimuth: {30.0, 60.0, 90.0, 110.0, 135.0}) {
+				Check(alike(azimuth, 0) < 0.15, "an ear-level sound would be lifted");
+			}
+			Check(alike(70, 50) > 0.25, "a height sound would not be lifted");
+		}
+	}
+}
+
+// A 5.1 host: SDL folds the 7.1 mix, and the fold makes a sound at the side alike in front and back.
+// So the scene is decoded without the Neural:X part, whichever was asked for.
+void TestSpatialOnFiveOne() {
+	using namespace Libs::Audio::Ambisonics;
+	g_host_channels      = 6;
+	const auto context   = CreateContext(1, 4);
+	auto       param     = MakeParam(0x100);
+	param.port_type      = 0x100;
+	const auto     port  = CreatePort(context, param);
+	const uint32_t w     = 64;
+	SetAttribute(port, 8, w);
+	const std::vector<float> pcm(512, 0.5f);
+	SetPcm(port, pcm.data());
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	const auto output = PushPcm(context, 512 * 8 * sizeof(float));
+	Check(output.size() == 1, "a scene did not play on a 5.1 host");
+	std::array<float, 8> got {};
+	std::memcpy(got.data(), output[0].data(), sizeof(got));
+	const auto table = MakeTable(Layout::Surround71, 1);
+	for (size_t s = 0; s < 8; s++) {
+		Check(std::abs(got[s] - 0.5f * table[0][s]) < 1e-4f, "a 5.1 host did not get the plain decoder");
+	}
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Check(LiveDeviceCount() == 0, "5.1 context leaked its output device");
+	g_host_channels = 2;
+}
+
+// KYTY_AUDIO_SPATIAL=1 on an output with ceiling channels: the scene is decoded to 7.1.4, a sound
+// above plays on the ceiling and one at ear level hardly does.
+void TestCeilingDecoder() {
+	using namespace Libs::Audio::Ambisonics;
+	using Libs::Audio::AudioInternal::Format;
+	g_host_channels = 8;
+	g_host_heights  = true;
+	{
+		std::lock_guard lock(g_device_mutex);
+		g_open_formats.clear();
+	}
+	const auto context = CreateContext(1, 16);
+	{
+		std::lock_guard lock(g_device_mutex);
+		Check(g_open_formats.size() == 1 && g_open_formats[0] == Format::Float12ChStd,
+		      "an output with ceiling channels did not get a 12-channel object mix");
+	}
+	auto param      = MakeParam(0x100);
+	param.port_type = 0x100;
+	std::array<AudioOut2::AudioOut2PortHandle, 16> ports {};
+	for (auto& port: ports) {
+		port = CreatePort(context, param);
+	}
+	const auto play = [&](double azimuth, double elevation) {
+		const auto harmonics = Harmonics(Direction(azimuth, elevation));
+		std::vector<std::vector<float>> pcm(16);
+		for (uint32_t acn = 0; acn < 16; acn++) {
+			pcm[acn].assign(512, static_cast<float>(0.5 * harmonics[acn]));
+			const Pcm       input {pcm[acn].data()};
+			const float     gain    = 1.0f;
+			const uint32_t  channel = 64 + acn;
+			const Attribute attributes[] {{0, 0, &input, sizeof(input)},
+			                              {1, 0, &gain, sizeof(gain)},
+			                              {8, 0, &channel, sizeof(channel)}};
+			Check(AudioOut2::AudioOut2PortSetAttributes(ports[acn], AsAttribute(attributes), 3) == OK,
+			      "ceiling attributes could not be set");
+		}
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+		const auto output = PushPcm(context, 512 * 12 * sizeof(float));
+		Check(output.size() == 1, "ceiling push did not output exactly once");
+		std::array<float, 12> g {};
+		std::memcpy(g.data(), output[0].data(), sizeof(g));
+		for (auto& v: g) {
+			v /= 0.5f;
+		}
+		return g;
+	};
+	struct Case {
+		double azimuth, elevation;
+		int    speaker;
+	};
+	const Case cases[] {{0, 0, 2},     {30, 0, 0},   {-30, 0, 1},   {135, 0, 4},   {-135, 0, 5}, {90, 0, 6},
+	                    {-90, 0, 7},   {45, 45, 8},  {-45, 45, 9},  {135, 45, 10}, {-135, 45, 11}};
+	for (const auto& test: cases) {
+		const auto g     = play(test.azimuth, test.elevation);
+		double     power = 0, above = 0;
+		for (int s = 0; s < 12; s++) {
+			power += g[s] * g[s];
+			above += s >= 8 ? g[s] * g[s] : 0.0;
+			Check(s == test.speaker || g[s] < g[test.speaker],
+			      "a sound is not loudest on its own speaker (7.1.4)");
+			Check(g[s] > -0.05f, "a sound plays in anti-phase on a speaker (7.1.4)");
+		}
+		std::printf("7.1.4 %4.0f/%2.0f: own speaker %.2f, power %.2f, ceiling %.0f %%\n", test.azimuth,
+		            test.elevation, g[test.speaker], power, 100 * above / power);
+		Check(g[3] == 0.0f, "the LFE got a part of the scene (7.1.4)");
+		Check(power > 0.6 && power < 1.4, "a sound's power depends too much on its direction (7.1.4)");
+		// A scene of the third order is blurred: 5 to 12 % of a sound at ear level is above it.
+		Check(test.elevation > 0 ? above > 0.6 * power : above < 0.15 * power,
+		      "the ceiling plays the wrong share of a sound");
+	}
+	const auto top = play(0, 90);
+	for (int s = 0; s < 12; s++) {
+		Check(s < 8 ? std::abs(top[s]) < 0.1f : std::abs(top[s] - top[8]) < 0.01f && top[s] > 0.3f,
+		      "a sound overhead does not play alike on the four ceiling speakers");
+	}
+	const auto below = play(0, -90);
+	for (int s = 8; s < 12; s++) {
+		Check(std::abs(below[s]) < 0.1f, "a sound below plays on the ceiling");
+	}
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Check(LiveDeviceCount() == 0, "ceiling context leaked its output device");
+	g_host_heights  = false;
+	g_host_channels = 2;
+}
+
+// Without the option, and with neuralx, an output with ceiling channels gets the 8-channel mix.
+void TestCeilingNeedsItsMode() {
+	g_host_channels = 8;
+	g_host_heights  = true;
+	{
+		std::lock_guard lock(g_device_mutex);
+		g_open_formats.clear();
+	}
+	const auto context = CreateContext(1, 2);
+	{
+		std::lock_guard lock(g_device_mutex);
+		Check(g_open_formats.size() == 1 &&
+		          g_open_formats[0] == Libs::Audio::AudioInternal::Format::Float8ChStd,
+		      "the 12-channel mix was used without its option");
+	}
+	AudioOut2::AudioOut2ContextDestroy(context);
+	g_host_heights  = false;
+	g_host_channels = 2;
+}
+
 void TestFloat12ChannelPortOutputsPcm() {
 	const auto context = CreateContext();
 	const auto param   = MakeParam(0x0c00);
@@ -594,18 +862,26 @@ void TestAsynchronousDevicePushKeepsQueueBounded() {
 	SetPcm(port, pcm);
 	ResetOutputCalls();
 
-	Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "first async push failed");
-	Check(AudioOut2::AudioOut2ContextPush(context, 0) != OK,
-	      "full async queue accepted another buffer");
+	// (with KYTY_AUDIO2_PUSH_WAIT_SLOT=1 the queue holds a grain more, and a push at a full one answers OK, as a console's; it plays nothing either way)
+	const uint32_t capacity = g_push_wait_slot ? 2 : 1;
+	g_process_time_frozen   = true;
+	for (uint32_t push = 0; push < capacity; push++) {
+		SetPcm(port, pcm);
+		Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "async push into a free entry failed");
+	}
+	SetPcm(port, pcm);
+	Check((AudioOut2::AudioOut2ContextPush(context, 0) == OK) == g_push_wait_slot,
+	      "a push at a full async queue gave the wrong answer");
 	const auto calls = OutputCalls();
-	Check(calls.size() == 1 && !calls[0], "rejected async push reached the device backend");
+	Check(calls.size() == capacity && !calls[0], "an async push at a full queue reached the device backend");
 
 	uint32_t queued    = 0;
 	uint32_t available = 0;
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) ==
 	          static_cast<int>(0x80268008u),
 	      "a full queue's level query did not report NOT_READY");
-	Check(queued == 1 && available == 0, "async queue level does not match accepted pushes");
+	Check(queued == capacity && available == 0, "async queue level does not match accepted pushes");
+	g_process_time_frozen = false;
 
 	AudioOut2::AudioOut2PortDestroy(port);
 	AudioOut2::AudioOut2ContextDestroy(context);
@@ -620,9 +896,10 @@ void TestHandleWithoutPcmDoesNotBypassQueue() {
 	ResetOutputCalls();
 
 	if (g_push_wait_slot) {
-		// The push waits for its 512-sample grain to drain from the queue.
+		// The queue holds two; the second push waits for a 512-sample grain to drain from it.
 		const auto start = g_process_time.load();
 		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "empty sync push failed");
+		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "second empty sync push failed");
 		Check(g_process_time - start >= 10667, "handle without PCM bypassed queue backpressure");
 	} else {
 		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "empty sync push failed");
@@ -680,18 +957,19 @@ void TestQueueLevelResults() {
 	constexpr int invalid_param = static_cast<int>(0x80268001u);
 	constexpr int not_ready     = static_cast<int>(0x80268008u);
 	const auto    context       = CreateContext(2);
+	const uint32_t capacity     = g_push_wait_slot ? 3 : 2;
 	g_process_time_frozen       = true;
 	uint32_t queued = 7, available = 7;
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, nullptr, nullptr) == invalid_param,
 	      "two null outputs were accepted");
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, nullptr, &available) == OK &&
-	          available == 2,
+	          available == capacity,
 	      "an empty queue's free entries were wrong");
-	Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK &&
-	          AudioOut2::AudioOut2ContextPush(context, 0) == OK,
-	      "async pushes failed");
+	for (uint32_t push = 0; push < capacity; push++) {
+		Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "async push failed");
+	}
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) == not_ready &&
-	          queued == 2 && available == 0,
+	          queued == capacity && available == 0,
 	      "a full queue did not report NOT_READY with its levels");
 	g_process_time_frozen = false;
 	AudioOut2::AudioOut2ContextDestroy(context);
@@ -700,12 +978,57 @@ void TestQueueLevelResults() {
 	              invalid_param &&
 	          queued == 7 && available == 7,
 	      "a destroyed context answered the level query");
-	// Without the switch a synchronous push to an unknown context waits forever (as before).
-	if (g_push_wait_slot) {
-		Check(AudioOut2::AudioOut2ContextPush(context, 0) == invalid_param &&
-		          AudioOut2::AudioOut2ContextPush(context, 1) == invalid_param,
-		      "a destroyed context accepted a push");
+	Check(AudioOut2::AudioOut2ContextPush(context, 0) == invalid_param &&
+	          AudioOut2::AudioOut2ContextPush(context, 1) == invalid_param,
+	      "a destroyed context accepted a push");
+}
+
+// KYTY_AUDIO2_PUSH_WAIT_SLOT=1: the answers of a console to rounds of Advance, Push(0) and GetQueueLevel on a queue that does not drain: one entry more than the
+// depth, the level query NOT_READY at the last one with both numbers written, then every Advance refused, every push OK and the level unchanged. Measured on a
+// PS5 11.60 by xXPBSXx (AnyPS5 PR 33133) for the depths 1, 2, 3 and 5; the refused Advance in the run of depth 3.
+void TestAdvanceFillsTheQueueAsAConsole() {
+	constexpr int not_ready = static_cast<int>(0x80268008u);
+	for (const uint32_t depth: {1u, 2u, 3u, 5u}) {
+		const auto context    = CreateContext(depth);
+		g_process_time_frozen = true;
+		const auto level_is   = [&](uint32_t level, uint32_t available, int result) {
+			uint32_t is = 99, free = 99;
+			Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &is, &free) == result && is == level && free == available, "the queue level is not a console's");
+		};
+		level_is(0, depth + 1, OK);
+		for (uint32_t round = 1; round <= depth + 1; round++) {
+			Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "an advance into a free entry failed");
+			Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "a push failed");
+			level_is(round, depth + 1 - round, round == depth + 1 ? not_ready : OK);
+		}
+		const auto refused = Libs::Audio::Counts::g_advance_full.load();
+		for (int more = 0; more < 3; more++) {
+			Check(AudioOut2::AudioOut2ContextAdvance(context) == not_ready, "an advance into a full queue was not refused");
+			Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "a push at a full queue failed");
+			level_is(depth + 1, 0, not_ready);
+		}
+		Check(Libs::Audio::Counts::g_advance_full == refused + 3, "refused advances were not counted");
+		g_process_time_frozen = false;
+		AudioOut2::AudioOut2ContextDestroy(context);
 	}
+}
+
+// Each look at the level is counted, and each that finds nothing; the line comes once a minute from the first output on.
+void TestCounts() {
+	namespace Counts    = Libs::Audio::Counts;
+	const auto context  = CreateContext(4);
+	const auto asked = Counts::g_level_asks.load(), empty = Counts::g_level_empty.load();
+	uint32_t   level    = 0;
+	g_process_time_frozen = true;
+	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &level, nullptr) == OK, "query failed");
+	Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "push failed");
+	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &level, nullptr) == OK && level == 1, "query failed");
+	Check(Counts::g_level_asks == asked + 2 && Counts::g_level_empty == empty + 1, "looks at the queue level were not counted");
+	g_process_time_frozen = false;
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Counts::g_next_report = 0;
+	Check(!Counts::Report(1000) && !Counts::Report(1000 + Counts::kReportEvery - 1), "the counts were said too early");
+	Check(Counts::Report(1000 + Counts::kReportEvery) && !Counts::Report(1001 + Counts::kReportEvery), "the counts were not said once a minute");
 }
 
 void TestPcmCopiedBeforeScratchBufferReuse() {
@@ -759,13 +1082,14 @@ void TestAdvancedGrainsPlayOldestFirst() {
 	uint32_t available = 0;
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) == OK,
 	      "queue-level query failed");
-	Check(queued == 2 && available == 2, "queue level did not count the advanced grains");
+	const uint32_t free_entries = g_push_wait_slot ? 3 : 2; // of a depth of 4, and one more with the switch
+	Check(queued == 2 && available == free_entries, "queue level did not count the advanced grains");
 	const auto pcm_bytes = first.size() * sizeof(float);
 	CheckSamples(PushPcm(context, pcm_bytes).at(0), {0.25f}, "push did not play the oldest grain");
 	CheckSamples(PushPcm(context, pcm_bytes).at(0), {-0.5f}, "push did not play the next grain");
 	Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) == OK,
 	      "queue-level query failed");
-	Check(queued == 2 && available == 2, "pushed grains left the queue level");
+	Check(queued == 2 && available == free_entries, "pushed grains left the queue level");
 	g_process_time_frozen = false;
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
@@ -790,9 +1114,28 @@ void TestPadPortsFollowTheActivePad() {
 		return state.output;
 	};
 
+	// The main output's answer: 1, or 0x40 (headphones) when this run has KYTY_AUDIO_HEADPHONES=1.
+	const char*    headphones = std::getenv("KYTY_AUDIO_HEADPHONES");
+	const uint16_t main_out   = headphones != nullptr && headphones[0] == '1' && headphones[1] == '\0' ? 0x40 : 1;
+	const auto     main_port  = CreatePort(context, make(0));
+	Check(output(main_port) == main_out, "the main port did not report the main output (or headphones with the switch)");
+	// The Home menu's row changes the answer while running; each change counts as a reroute, setting the same value does not.
+	const bool     was_on   = main_out == 0x40;
+	const uint16_t reroutes = state.reroute_counter;
+	Libs::Audio::Headphones::Set(!was_on);
+	Check(output(main_port) == (was_on ? 1 : 0x40), "the main port did not follow the headphones switch while running");
+	Check(state.reroute_counter == static_cast<uint16_t>(reroutes + 1), "a headphones change did not raise the reroute counter");
+	Libs::Audio::Headphones::Set(!was_on);
+	Check(output(main_port) == (was_on ? 1 : 0x40) && state.reroute_counter == static_cast<uint16_t>(reroutes + 1),
+	      "setting the same headphones value counted as a reroute");
+	Libs::Audio::Headphones::Set(was_on);
+	Check(output(main_port) == main_out && state.reroute_counter == static_cast<uint16_t>(reroutes + 2),
+	      "the main port did not go back with the headphones switch");
+	AudioOut2::AudioOut2PortDestroy(main_port);
+
 	// No pad, or a DualShock 4: the main output.
 	Libs::Controller::SetActiveControllerPadPorts(false, false);
-	Check(output(speaker_port) == 1 && output(vibration_port) == 1, "a pad port claimed a controller without one");
+	Check(output(speaker_port) == main_out && output(vibration_port) == main_out, "a pad port claimed a controller without one");
 
 	// A DualSense has both ports.
 	Libs::Controller::SetActiveControllerPadPorts(true, true);
@@ -801,7 +1144,7 @@ void TestPadPortsFollowTheActivePad() {
 
 	// An Xbox/XInput pad has no pad speaker, but its rumble motors take the vibration port.
 	Libs::Controller::SetActiveControllerPadPorts(false, true);
-	Check(output(speaker_port) == 1, "an Xbox pad claimed a pad speaker it does not have");
+	Check(output(speaker_port) == main_out, "an Xbox pad claimed a pad speaker it does not have");
 	Check(output(vibration_port) == 4, "an Xbox pad did not report its vibration port");
 
 	Libs::Controller::SetActiveControllerPadPorts(false, false);
@@ -861,6 +1204,14 @@ void TestPortGainAndValidation() {
 		Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(&attribute), 1) ==
 		          static_cast<int32_t>(0x80268001u), "malformed gain was accepted");
 	}
+	const std::array longer {0.125f, 0.75f, 9.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f}; // more gains than channels: the first two count
+	SetAttribute(port, 1, longer);
+	SetPcm(port, pcm.data());
+	check_output({0.125f, 0.75f}, 0.75f);
+	const Attribute uneven {1, 0, &longer, sizeof(gain) + 1};
+	Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(&uneven), 1) == static_cast<int32_t>(0x80268001u),
+	      "gains with a part of one were accepted");
+	SetAttribute(port, 1, gain);
 	SetPcm(port, pcm.data());
 	const Attribute duplicates[] {{0, 0, &replacement, sizeof(replacement)},
 	                              {1, 0, &gain, sizeof(gain)}, {1, 0, &gain, sizeof(gain)}};
@@ -999,13 +1350,152 @@ void TestBlockedPushOnlyHoldsItsContext() {
 	AudioOut2::AudioOut2ContextDestroy(other);
 }
 
+// On a 5.1/7.1 host the object mix has 8 channels (FL FR C LFE BL BR SL SR) and a first-order
+// ambisonics field is decoded to the speakers (in-phase, k = 1 / sqrt(10.5)); before, W and Y were
+// folded to front left/right and everything else was dropped.
+void TestObjectAmbisonicsOnSurroundHost() {
+	using Libs::Audio::AudioInternal::Format;
+	g_host_channels = 8;
+	{
+		std::lock_guard lock(g_device_mutex);
+		g_open_formats.clear();
+	}
+	const auto context = CreateContext(1, 2);
+	{
+		std::lock_guard lock(g_device_mutex);
+		Check(g_open_formats.size() == 1 && g_open_formats[0] == Format::Float8ChStd,
+		      "surround host did not get an 8-channel object mix");
+	}
+	auto param        = MakeParam(0x100);
+	param.port_type   = 0x100;
+	const auto object = CreatePort(context, param);
+	const auto other  = CreatePort(context, param);
+
+	const float        k   = static_cast<float>(1.0 / std::sqrt(10.5));
+	const float        c30 = std::cos(30.0f * 3.14159265f / 180.0f), s30 = 0.5f;
+	const float        c135 = -0.70710678f, s135 = 0.70710678f;
+	const float        gain = 0.5f;
+	std::vector<float> pcm(512, 0.5f);
+	constexpr auto     output_bytes = 512 * 8 * sizeof(float);
+	auto               play         = [&](AudioOut2::AudioOut2PortHandle port, uint32_t channel) {
+		const Pcm       input {pcm.data()};
+		const Attribute attributes[] {{0, 0, &input, sizeof(input)},
+		                              {1, 0, &gain, sizeof(gain)},
+		                              {8, 0, &channel, sizeof(channel)}};
+		Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(attributes), 3) == OK,
+		      "object attributes could not be set");
+	};
+	struct Case {
+		uint32_t channel;
+		float    speakers[8];
+	};
+	const float w = 0.25f * k;
+	const Case  cases[] {
+	    {64, {w, w, w, 0, w, w, w, w}}, // W
+	    {0,
+		 {w * 1.41421356f, w * 1.41421356f, w * 1.41421356f, 0, w * 1.41421356f, w * 1.41421356f,
+		  w * 1.41421356f, w * 1.41421356f}},                        // FuMa W
+	    {65, {w * s30, -w * s30, 0, 0, w * s135, -w * s135, w, -w}}, // Y (left)
+	    {2, {w * s30, -w * s30, 0, 0, w * s135, -w * s135, w, -w}},  // FuMa Y
+	    {67, {w * c30, w * c30, w, 0, w * c135, w * c135, 0, 0}},    // X (front)
+	    {1, {w * c30, w * c30, w, 0, w * c135, w * c135, 0, 0}},     // FuMa X
+	    {66, {0, 0, 0, 0, 0, 0, 0, 0}},                              // Z: height
+	    {3, {0, 0, 0, 0, 0, 0, 0, 0}},                               // FuMa Z
+	    {68, {0, 0, 0, 0, 0, 0, 0, 0}},                              // second order
+	    {UINT32_MAX,
+		 {0.25f * 0.70710678f, 0.25f * 0.70710678f, 0, 0, 0, 0, 0, 0}}, // ordinary object
+	};
+	// Each speaker's gain for W, Y and X as the mixer produced them (input 0.5, port gain 0.5).
+	float measured_w[8] {}, measured_y[8] {}, measured_x[8] {};
+	for (const auto& test: cases) {
+		play(object, test.channel);
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+		const auto output = PushPcm(context, output_bytes);
+		Check(output.size() == 1, "object push did not output exactly once");
+		const auto& out = output[0];
+		Check(out.size() == output_bytes, "incorrect PCM size");
+		for (size_t i = 0; i < out.size() / sizeof(float); i++) {
+			float sample;
+			std::memcpy(&sample, out.data() + i * sizeof(float), sizeof(float));
+			Check(std::abs(sample - test.speakers[i % 8]) < 0.00001f,
+			      "ambisonics decoded to the wrong speakers");
+		}
+		float* measured = test.channel == 64   ? measured_w
+		                  : test.channel == 65 ? measured_y
+		                  : test.channel == 67 ? measured_x
+		                                       : nullptr;
+		if (measured != nullptr) {
+			std::memcpy(measured, out.data(), 8 * sizeof(float));
+		}
+	}
+
+	// A source straight ahead (W + X): loudest in the centre, quietest behind, nothing in anti-
+	// phase, and the power of a W-only source on the stereo fold-down averaged over the horizon.
+	play(object, 64);
+	play(other, 67);
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	const auto front = PushPcm(context, output_bytes).at(0);
+	float      g[8];
+	std::memcpy(g, front.data(), sizeof(g));
+	Check(g[2] > g[0] && g[0] == g[1] && g[0] > g[6] && g[6] > g[4] && g[3] == 0.0f,
+	      "a frontal source is not centred on the front speakers");
+	for (const float v: g) {
+		Check(v >= 0.0f, "a frontal source plays in anti-phase on a speaker");
+	}
+	// A source on the horizon at azimuth a is W = 1, X = cos a, Y = sin a.
+	double power = 0;
+	for (int deg = 0; deg < 360; deg++) {
+		const double a = deg * 3.14159265358979 / 180.0;
+		for (int s = 0; s < 8; s++) {
+			const double v =
+			    (measured_w[s] + measured_x[s] * std::cos(a) + measured_y[s] * std::sin(a)) / 0.25;
+			power += v * v / 360.0;
+		}
+	}
+	Check(std::abs(power - 1.0) < 0.001, "decoder power differs from the stereo fold-down's");
+
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Check(LiveDeviceCount() == 0, "object context leaked its output device");
+	g_host_channels = 2;
+}
+
+// Left is positive, the slots are the ports' channels (sides before backs), and a slot without a speaker, or the LFE's, has no direction.
+void TestSpeakerAngles() {
+	struct Info {
+		uint8_t  type;
+		uint8_t  pad[3];
+		uint32_t bits;
+		uint32_t flags;
+		uint32_t pad3;
+		int16_t  angle[16][2];
+	};
+	static_assert(sizeof(Info) == 80);
+	const auto check = [](int host, uint32_t bits, const std::vector<int>& azimuth) {
+		g_host_channels = host;
+		Info info;
+		std::memset(&info, 0x55, sizeof(info));
+		Check(AudioOut2::AudioOut2GetSpeakerInfo(reinterpret_cast<AudioOut2::AudioOut2SpeakerInfo*>(&info), 1) == OK && info.type == 0 &&
+		          info.bits == bits && info.flags == 0,
+		      "speaker info: type, bits, flags");
+		for (size_t i = 0; i < 16; i++) {
+			const int want = i < azimuth.size() ? azimuth[i] : -360;
+			Check(info.angle[i][0] == want && info.angle[i][1] == (want == -360 ? -360 : 0), "speaker info: an angle");
+		}
+	};
+	check(2, 0x03, {30, -30});
+	check(6, 0x3f, {30, -30, 0, -360, 110, -110});
+	check(8, 0xff, {30, -30, 0, -360, 90, -90, 135, -135});
+	g_host_channels = 2;
+}
+
 } // namespace
 
 namespace Libs::Audio::AudioInternal {
 
-int AudioOutOpen(int type, uint32_t /*samples_num*/, uint32_t /*freq*/, Format /*format*/) {
+int AudioOutOpen(int type, uint32_t /*samples_num*/, uint32_t /*freq*/, Format format) {
 	std::unique_lock lock(g_device_mutex);
-	const int        handle = g_next_device++;
+	g_open_formats.push_back(format);
+	const int handle = g_next_device++;
 	g_live_devices.push_back(handle);
 	if (type != 10) {
 		g_device_backed_handles.push_back(handle);
@@ -1029,6 +1519,10 @@ void AudioOutClose(int handle) {
 	if (device_it != g_device_backed_handles.end()) {
 		g_device_backed_handles.erase(device_it);
 	}
+}
+
+bool HeightsAvailable() {
+	return g_host_heights;
 }
 
 bool AudioOutHasDevice(int handle) {
@@ -1066,7 +1560,7 @@ uint32_t AudioOutOutputs(const OutputParam* params, uint32_t num, bool blocking)
 namespace Libs::Audio {
 
 int DetectedOutputChannels(bool) {
-	return 2;
+	return g_host_channels;
 }
 
 } // namespace Libs::Audio
@@ -1079,9 +1573,10 @@ uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
 
 } // namespace Libs::LibKernel
 
-int main() {
+int main(int, char** argv) {
 	Check(AudioOut2::AudioOut2UserCreate(1000, &g_user_handle) == OK, "test user create failed");
 	TestUserSupportedAttributes();
+	TestSpeakerAngles();
 	TestSlotReuse();
 	TestObjectPortCapacityPerContext();
 	TestContextPortLimits();
@@ -1092,7 +1587,9 @@ int main() {
 	TestSynchronousDevicePushBypassesModelledQueue();
 	if (g_push_wait_slot) {
 		TestSynchronousPushLeavesFreeEntry();
+		TestAdvanceFillsTheQueueAsAConsole();
 	}
+	TestCounts();
 	TestFloat12ChannelPortOutputsPcm();
 	TestAsynchronousDevicePushKeepsQueueBounded();
 	TestHandleWithoutPcmDoesNotBypassQueue();
@@ -1104,10 +1601,28 @@ int main() {
 	TestPortGainAndValidation();
 	TestPadPortsFollowTheActivePad();
 	TestObjectGainAndAmbisonics();
+	const char*            env     = std::getenv("KYTY_AUDIO_SPATIAL");
+	const std::string_view spatial = env != nullptr ? env : "";
+	TestSpatialTables();
+	if (spatial == "1" || spatial == "neuralx") {
+		TestSpatialDecoder(spatial == "neuralx");
+		TestSpatialOnFiveOne();
+		spatial == "1" ? TestCeilingDecoder() : TestCeilingNeedsItsMode();
+	} else {
+		TestObjectAmbisonicsOnSurroundHost();
+		TestCeilingNeedsItsMode();
+	}
 	TestObjectBusRouting();
 	TestBlockedPushOnlyHoldsItsContext();
 	Check(AudioOut2::AudioOut2UserDestroy(g_user_handle) == OK, "test user destroy failed");
 	std::printf("AudioOut2PortTests: all cases passed (KYTY_AUDIO2_PUSH_WAIT_SLOT %s)\n",
 	            g_push_wait_slot ? "on" : "off");
+	// The switch is read once a process: the same again with it on.
+	if (std::getenv("KYTY_AUDIO2_PUSH_WAIT_SLOT") == nullptr) {
+		std::fflush(stdout);
+		setenv("KYTY_AUDIO2_PUSH_WAIT_SLOT", "1", 1);
+		execl("/proc/self/exe", argv[0], static_cast<char*>(nullptr));
+		Check(false, "the run with the switch on did not start");
+	}
 	return 0;
 }

@@ -1,4 +1,6 @@
+#include "common/askCount.h"
 #include "common/liveFlags.h"
+#include "graphics/presentation/menuPause.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -6,17 +8,32 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "emulator.h"
+#include "graphics/presentation/gameMenu.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "libs/dialog.h"
 #include "libs/errno.h"
+#include "libs/hdrCalibration.h"
+#include "libs/hdrCalibrationStore.h"
+#include "libs/hostZone.h"
 #include "libs/libs.h"
+#include "libs/systemParams.h"
 #include "libs/systemService.h"
 #include "loader/symbolDatabase.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
+#include <fstream>
 #include <mutex>
+#include <string>
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+#include <langinfo.h>
+#include <locale.h>
+#endif
 
 namespace Libs {
 
@@ -30,11 +47,7 @@ namespace SystemService {
 [[maybe_unused]] constexpr int PARAM_ID_TIME_ZONE           = 4;
 [[maybe_unused]] constexpr int PARAM_ID_SUMMERTIME          = 5;
 [[maybe_unused]] constexpr int PARAM_ID_SYSTEM_NAME         = 6;
-[[maybe_unused]] constexpr int PARAM_ID_GAME_PARENTAL_LEVEL = 7;
-[[maybe_unused]] constexpr int PARAM_ID_CC_ENABLE           = 100;
-[[maybe_unused]] constexpr int PARAM_ID_SCREEN_READER       = 208;
 constexpr int                  PARAM_ID_LANG_PS5            = 400; // PPSA01325
-[[maybe_unused]] constexpr int PARAM_ID_ENTER_BUTTON_ASSIGN = 1000;
 
 [[maybe_unused]] constexpr int PARAM_DATE_FORMAT_YYYYMMDD = 0;
 [[maybe_unused]] constexpr int PARAM_DATE_FORMAT_DDMMYYYY = 1;
@@ -43,34 +56,16 @@ constexpr int                  PARAM_ID_LANG_PS5            = 400; // PPSA01325
 [[maybe_unused]] constexpr int PARAM_TIME_FORMAT_12HOUR = 0;
 [[maybe_unused]] constexpr int PARAM_TIME_FORMAT_24HOUR = 1;
 
-[[maybe_unused]] constexpr int PARAM_CC_DISABLED = 0;
-[[maybe_unused]] constexpr int PARAM_CC_ENABLED  = 1;
-
 [[maybe_unused]] constexpr int MAX_SYSTEM_NAME_LENGTH = 65;
-
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_OFF     = 0;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL01 = 1;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL02 = 2;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL03 = 3;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL04 = 4;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL05 = 5;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL06 = 6;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL07 = 7;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL08 = 8;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL09 = 9;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL10 = 10;
-[[maybe_unused]] constexpr int PARAM_GAME_PARENTAL_LEVEL11 = 11;
-
-[[maybe_unused]] constexpr int PARAM_ENTER_BUTTON_ASSIGN_CIRCLE = 0;
-[[maybe_unused]] constexpr int PARAM_ENTER_BUTTON_ASSIGN_CROSS  = 1;
 
 struct SystemServiceStatus {
 	int32_t event_num                  = 0;
 	bool    is_system_ui_overlaid      = false;
 	bool    is_in_background_execution = false;
 	bool    is_vr_play_area_overlaid   = false;
-	uint8_t reserved[127]              = {};
+	uint8_t reserved[129]              = {};
 };
+static_assert(sizeof(SystemServiceStatus) == 136); // a console clears all of them
 
 struct SystemServiceEvent {
 	int32_t event_type;
@@ -96,6 +91,89 @@ struct SystemServiceHdrToneMapLuminance {
 	float min_tone_map_luminance;
 };
 
+// The date format, time format, time zone and daylight saving a title asks the console for come from the host
+// (libs/systemParams.h). KYTY_SYSPARAM_HOST=0 (read once) turns that off: the fixed DD/MM/YYYY, 24-hour, UTC+3, no
+// daylight saving of before. The formats are read once, from the locale of LC_ALL / LC_TIME / LANG in the environment and in
+// ~/.config/locale.conf and /etc/locale.conf (HostParams::TimeLocaleOf; none, C or POSIX: the fixed ones stay); the
+// zone on every call, so a daylight-saving change during a session is followed.
+struct HostFormats {
+	bool on          = false;
+	int  date_format = PARAM_DATE_FORMAT_DDMMYYYY;
+	int  time_format = PARAM_TIME_FORMAT_24HOUR;
+};
+
+static HostParams::Zone HostZoneNow() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return {+180, 0};
+#else
+	const auto offset = HostZone::At(std::time(nullptr));
+	return HostParams::ZoneOf(offset.standard, offset.daylight);
+#endif
+}
+
+static const HostFormats& HostFormatsOnce() {
+	static const HostFormats formats = [] {
+		HostFormats f;
+		const char* v = std::getenv("KYTY_SYSPARAM_HOST");
+		f.on          = !(v != nullptr && v[0] == '0' && v[1] == '\0');
+		if (!f.on) {
+			return f;
+		}
+		std::string name = "none";
+		std::string d_fmt, t_fmt;
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+		const auto env = [](const char* name) {
+			const char* value = std::getenv(name);
+			return std::string(value != nullptr ? value : "");
+		};
+		// The user's file wins over the system's, as systemd reads them. At most 4 KiB of each.
+		const auto conf = [&env](const char* key) {
+			std::string home = env("XDG_CONFIG_HOME");
+			if (home.empty() && !env("HOME").empty()) {
+				home = env("HOME") + "/.config";
+			}
+			for (const std::string& path: {home.empty() ? std::string() : home + "/locale.conf", std::string("/etc/locale.conf")}) {
+				std::ifstream file(path);
+				if (path.empty() || !file) {
+					continue;
+				}
+				std::string text(4096, '\0');
+				file.read(text.data(), static_cast<std::streamsize>(text.size()));
+				text.resize(static_cast<size_t>(file.gcount()));
+				if (auto value = HostParams::LocaleConfValue(text, key); !value.empty()) {
+					return value;
+				}
+			}
+			return std::string();
+		};
+		const std::string lc_all = env("LC_ALL"), lc_time = env("LC_TIME"), lang = env("LANG");
+		const std::string conf_lc_time = conf("LC_TIME"), conf_lang = conf("LANG");
+		if (const auto locale = HostParams::TimeLocaleOf(lc_all, lc_time, conf_lc_time, lang, conf_lang); !locale.empty()) {
+			name = std::string(locale);
+			// A locale object of its own: the process's locale stays "C".
+			if (locale_t loc = newlocale(LC_TIME_MASK, name.c_str(), static_cast<locale_t>(nullptr)); loc != static_cast<locale_t>(nullptr)) {
+				d_fmt = nl_langinfo_l(D_FMT, loc);
+				t_fmt = nl_langinfo_l(T_FMT, loc);
+				freelocale(loc);
+			} else {
+				name += " (not installed)";
+			}
+		}
+#endif
+		f.date_format = HostParams::DateFormatOf(d_fmt).value_or(PARAM_DATE_FORMAT_DDMMYYYY);
+		f.time_format = HostParams::TimeFormatOf(t_fmt).value_or(PARAM_TIME_FORMAT_24HOUR);
+		const auto zone = HostZoneNow();
+		char       line[256];
+		std::snprintf(line, sizeof(line),
+		              "[sysparam] console settings from the host (KYTY_SYSPARAM_HOST=0 turns it off): time zone %+d min, daylight saving %d, date "
+		              "format %d, time format %d (locale %s, date '%s', time '%s')",
+		              zone.minutes, zone.summertime, f.date_format, f.time_format, name.c_str(), d_fmt.c_str(), t_fmt.c_str());
+		Common::Live::StatOnce("sysparam-host", line);
+		return f;
+	}();
+	return formats;
+}
+
 static int KYTY_SYSV_ABI SystemServiceHideSplashScreen() {
 	PRINT_NAME();
 	Graphics::HideSplashScreen();
@@ -114,26 +192,29 @@ static int KYTY_SYSV_ABI SystemServiceParamGetInt(int param_id, int* value) {
 		return SYSTEM_SERVICE_ERROR_PARAMETER;
 	}
 
-	int v = 0;
+	int         v    = 0;
+	const auto& host = HostFormatsOnce();
 
 	switch (param_id) {
 		case PARAM_ID_LANG:
 		case PARAM_ID_LANG_PS5: v = static_cast<int>(Config::GetConsoleLanguage()); break;
-		case PARAM_ID_DATE_FORMAT: v = PARAM_DATE_FORMAT_DDMMYYYY; break;
-		case PARAM_ID_TIME_FORMAT: v = PARAM_TIME_FORMAT_24HOUR; break;
-		case PARAM_ID_TIME_ZONE: v = +180; break;
-		case PARAM_ID_SUMMERTIME: v = 0; break;
-		case PARAM_ID_GAME_PARENTAL_LEVEL: v = PARAM_GAME_PARENTAL_OFF; break;
-		case PARAM_ID_CC_ENABLE: v = PARAM_CC_DISABLED; break;
-		case PARAM_ID_SCREEN_READER: v = 0; break;
-		case PARAM_ID_ENTER_BUTTON_ASSIGN: v = PARAM_ENTER_BUTTON_ASSIGN_CROSS; break;
+		case PARAM_ID_DATE_FORMAT: v = host.date_format; break;
+		case PARAM_ID_TIME_FORMAT: v = host.time_format; break;
+		case PARAM_ID_TIME_ZONE: v = host.on ? HostZoneNow().minutes : +180; break;
+		case PARAM_ID_SUMMERTIME: v = host.on ? HostZoneNow().summertime : 0; break;
 		default: {
-			LOGF_COLOR(Log::Color::Yellow, " unsupported param_id %d, using 0\n", param_id);
-			char key[32], line[96];
-			std::snprintf(key, sizeof(key), "sysparam:%d", param_id);
-			std::snprintf(line, sizeof(line), "[sysparam] unsupported param_id %d (0x%x): answered 0", param_id,
-			              static_cast<unsigned>(param_id));
-			Common::Live::StatOnce(key, line);
+			const auto answer = ConsoleParams::ValueOf(param_id);
+			if (!answer.has_value()) {
+				// A PS5 refuses every other id and writes nothing, the PS4's parental level (7) and enter button (1000) among them.
+				LOGF_COLOR(Log::Color::Yellow, " unknown param_id %d\n", param_id);
+				char key[32], line[96];
+				std::snprintf(key, sizeof(key), "sysparam:%d", param_id);
+				std::snprintf(line, sizeof(line), "[sysparam] param_id %d (0x%x) is unknown to a PS5: error returned", param_id,
+				              static_cast<unsigned>(param_id));
+				Common::Live::StatOnce(key, line);
+				return SYSTEM_SERVICE_ERROR_PARAMETER;
+			}
+			v = *answer;
 			break;
 		}
 	}
@@ -155,7 +236,18 @@ static int KYTY_SYSV_ABI SystemServiceParamGetString(int param_id, char* buf, si
 	const char* value = nullptr;
 	switch (param_id) {
 		case PARAM_ID_SYSTEM_NAME: value = "Kyty"; break;
-		default: EXIT("unknown string param_id: %d\n", param_id);
+		default: {
+			// An id without a string answer: an error for the title to handle, as a console gives for an id it does
+			// not have, and one line in live.log. It ended the emulator before.
+			LOGF_COLOR(Log::Color::Yellow, " unsupported string param_id %d\n", param_id);
+			char key[32], line[96];
+			std::snprintf(key, sizeof(key), "sysparam-str:%d", param_id);
+			std::snprintf(line, sizeof(line), "[sysparam] unsupported string param_id %d (0x%x): error returned", param_id,
+			              static_cast<unsigned>(param_id));
+			Common::Live::StatOnce(key, line);
+			buf[0] = '\0';
+			return SYSTEM_SERVICE_ERROR_PARAMETER;
+		}
 	}
 
 	const auto len = std::strlen(value);
@@ -176,17 +268,24 @@ static int KYTY_SYSV_ABI SystemServiceReceiveEvent(SystemServiceEvent* event) {
 		return SYSTEM_SERVICE_ERROR_PARAMETER;
 	}
 
-	event->event_type = -1;
-	std::memset(event->data, 0, sizeof(event->data));
-
 	std::scoped_lock lock(g_event_mutex);
 	if (g_events.empty()) {
-		return SYSTEM_SERVICE_ERROR_NO_EVENT;
+		return SYSTEM_SERVICE_ERROR_NO_EVENT; // and the record stays as it is
 	}
+	std::memset(event->data, 0, sizeof(event->data));
 	event->event_type = g_events.front();
 	g_events.pop_front();
 	LOGF("\t SystemService event = 0x%08x\n", static_cast<uint32_t>(event->event_type));
 	return OK;
+}
+
+// Graphics::MenuPause (on by default; KYTY_MENU_PAUSE=0 at start or the Home menu's row turns it off): while
+// Kyty's Home menu is open the game is told the system UI covers it, as it is for a system dialog and as a console
+// tells it while its own menu is up. A title that checks this pauses itself and goes on when the menu closes; one that
+// never asks for its status is not affected. Nothing is frozen: the game's threads, sound and rendering run on, so a
+// row of the menu that applies live still shows.
+static bool MenuPauses() {
+	return Graphics::MenuPause::On();
 }
 
 static int KYTY_SYSV_ABI SystemServiceGetStatus(SystemServiceStatus* status) {
@@ -199,6 +298,10 @@ static int KYTY_SYSV_ABI SystemServiceGetStatus(SystemServiceStatus* status) {
 	const auto dialog                  = Dialog::SystemDialog::GetVisualState();
 	*status                            = SystemServiceStatus();
 	status->is_system_ui_overlaid      = dialog.active;
+	if (MenuPauses() && Graphics::GameMenuOpen()) {
+		status->is_system_ui_overlaid = true;
+		Common::Live::StatOnce("menu-pause", "[menu] pause with the Home menu: the title asked for its status with the Home menu open and was told the system UI covers it");
+	}
 	status->is_in_background_execution = dialog.background;
 	{
 		std::scoped_lock lock(g_event_mutex);
@@ -224,6 +327,8 @@ SystemServiceGetDisplaySafeAreaInfo(SystemServiceDisplaySafeAreaInfo* info) {
 static int KYTY_SYSV_ABI
 SystemServiceGetHdrToneMapLuminance(SystemServiceHdrToneMapLuminance* luminance) {
 	PRINT_NAME();
+	static std::atomic<uint64_t> asks {0};
+	Common::Live::CountAsk(asks, "HDR calibration (sceSystemServiceGetHdrToneMapLuminance)");
 
 	if (luminance == nullptr) {
 		return SYSTEM_SERVICE_ERROR_PARAMETER;
@@ -234,9 +339,38 @@ SystemServiceGetHdrToneMapLuminance(SystemServiceHdrToneMapLuminance* luminance)
 	// 637.32 (PQ code 0x2cf) full frame, 981.15 (0x2ff) peak and 0.12494 minimum. The full-frame value
 	// is what games tone map most of the picture to: a low one (80 nits before) gives a dim, washed out
 	// picture on an HDR display (issue #7).
-	luminance->max_full_frame_tone_map_luminance = 637.318970f;
-	luminance->max_tone_map_luminance            = 981.145996f;
-	luminance->min_tone_map_luminance            = 0.124935f;
+	// KYTY_HDR_PEAK_NITS / KYTY_HDR_FRAME_NITS / KYTY_HDR_MIN_NITS (libs/hdrCalibration.h) give the display's own
+	// values instead, as the console's adjustment would; read once. Without them: what the Home menu's Adjust HDR
+	// page saved (libs/hdrCalibrationStore.h: in this run, else its file, read once). None: the answer above, with no
+	// log line.
+	static const HdrCalibration::Luminance at_start = [] {
+		const bool  pinned = HdrCalibration::Store::PinnedBySettings();
+		std::string notes;
+		const auto  l = pinned ? HdrCalibration::Resolve(std::getenv("KYTY_HDR_PEAK_NITS"), std::getenv("KYTY_HDR_FRAME_NITS"),
+		                                               std::getenv("KYTY_HDR_MIN_NITS"), &notes)
+		                       : HdrCalibration::Store::Load(HdrCalibration::Store::FileFor(std::getenv("KYTY_MENU_SETTINGS")), &notes);
+		if (l.set || !notes.empty()) {
+			char line[512];
+			std::snprintf(line, sizeof(line), "[hdr] calibration answered to the game: peak %.2f, full frame %.2f, minimum %.4f nits (%s)%s%s",
+			              static_cast<double>(l.peak), static_cast<double>(l.frame), static_cast<double>(l.min),
+			              !l.set ? "the defaults" : pinned ? "from the KYTY_HDR_*_NITS settings" : "from the Adjust HDR page's file",
+			              notes.empty() ? "" : "; ", notes.c_str());
+			Common::Live::StatOnce("hdr-calibration", line);
+			std::fprintf(stderr, "%s\n", line);
+		}
+		return l;
+	}();
+	HdrCalibration::Luminance calibration = at_start;
+	if (uint32_t generation = 0; !HdrCalibration::Store::PinnedBySettings() && HdrCalibration::Store::Live(&calibration, &generation)) {
+		char key[40], line[256];
+		std::snprintf(key, sizeof(key), "hdr-calibration:%u", generation);
+		std::snprintf(line, sizeof(line), "[hdr] calibration answered to the game: peak %.2f, full frame %.2f, minimum %.4f nits (Adjust HDR page, this run)",
+		              static_cast<double>(calibration.peak), static_cast<double>(calibration.frame), static_cast<double>(calibration.min));
+		Common::Live::StatOnce(key, line);
+	}
+	luminance->max_full_frame_tone_map_luminance = calibration.frame;
+	luminance->max_tone_map_luminance            = calibration.peak;
+	luminance->min_tone_map_luminance            = calibration.min;
 
 	return OK;
 }
@@ -333,8 +467,23 @@ static int KYTY_SYSV_ABI SystemServiceReportAbnormalTermination(const void* info
 	return OK;
 }
 
-static void KYTY_SYSV_ABI SystemServiceInitializePlayerDialogParam() {
+// What a PS5 fills in (11.60, xXPBSXx's measurement, AnyPS5 PR 16546): 0x40 bytes, the size first, user -1 at 0x0c, zeros. The other fields have no known name.
+struct SystemServicePlayerDialogParam {
+	uint64_t size;
+	uint32_t unknown;
+	int32_t  user_id;
+	uint8_t  reserved[48];
+};
+static_assert(sizeof(SystemServicePlayerDialogParam) == 0x40);
+
+static void KYTY_SYSV_ABI SystemServiceInitializePlayerDialogParam(SystemServicePlayerDialogParam* param) {
 	PRINT_NAME();
+
+	if (param != nullptr) {
+		*param         = {};
+		param->size    = sizeof(*param);
+		param->user_id = -1;
+	}
 }
 
 static int KYTY_SYSV_ABI SystemServiceLaunchPlayerDialog() {

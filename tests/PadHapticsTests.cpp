@@ -12,6 +12,7 @@
 #include <numeric>
 #include <semaphore>
 #include <thread>
+#include <map>
 #include <vector>
 
 namespace {
@@ -34,7 +35,7 @@ std::vector<Device>                   devices;
 std::vector<SDL_AudioStream*>         streams;
 Rumble                                rumble {};
 Uint64                                now        = 1000;
-int                                   audio_refs = 0, opens = 0, rumble_calls = 0;
+int                                   audio_refs = 0, opens = 0, rumble_calls = 0, rumble_reports = 0;
 bool                                  fail_open = false, fail_resume = false;
 int                                   actual_channels = 4;
 SDL_AudioDeviceID                     opened_device   = 0;
@@ -55,6 +56,9 @@ std::binary_semaphore                 encode_started {0}, allow_encode {0};
 std::binary_semaphore                 write_started {0}, allow_write {0};
 SDL_AudioStream*                      default_stream      = nullptr;
 bool                                  fail_default_resume = false;
+bool                                  headphones_connected = false;
+std::map<int, int>                    pad_cards;    // pad -> its sound card
+std::map<SDL_AudioDeviceID, int>      device_cards; // sound device -> its card
 int                                   active_controller   = 1;
 float                                 speaker_scale = 1.0f, vibration_scale = 1.0f;
 } // namespace
@@ -163,6 +167,20 @@ Uint16 GetGamepadProduct(SDL_Gamepad*) {
 const char* GetGamepadSerial(SDL_Gamepad* pad) {
 	return reinterpret_cast<uintptr_t>(pad) == 3 ? "aa-bb-cc-dd-ee-03" : "aa-bb-cc-dd-ee-01";
 }
+const char* GetGamepadPath(SDL_Gamepad*) {
+	return nullptr;
+}
+int PadSoundCard(int controller) {
+	const auto it = pad_cards.find(controller);
+	return it != pad_cards.end() ? it->second : -1;
+}
+int DeviceCard(SDL_AudioDeviceID device) {
+	const auto it = device_cards.find(device);
+	return it != device_cards.end() ? it->second : -1;
+}
+bool HeadphonesConnected(int) {
+	return headphones_connected;
+}
 Uint64 GetTicksNS() {
 	return now * 1000000;
 }
@@ -236,6 +254,7 @@ bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration
 	// SDL only sends a new report when the strengths change.
 	if (large != cached_rumble[id].large || small != cached_rumble[id].small) {
 		pad_rumble[id] = {large, small, duration};
+		rumble_reports++;
 	}
 	cached_rumble[id] = {large, small, duration};
 	rumble            = pad_rumble[id];
@@ -259,6 +278,22 @@ bool SendGamepadEffect(SDL_Gamepad* pad, const void* data, int size) {
 }
 } // namespace Fake
 
+#include "graphics/presentation/vrInput.h"
+
+// No headset here: its controllers are not connected.
+namespace Libs::Vr {
+VrControllerInput OpenXrGetController(int) {
+	return {};
+}
+HandTouch headset_felt[2];
+int       headset_sounds = 0;
+void OpenXrVibrateSound(const HandTouch& left, const HandTouch& right) {
+	headset_felt[0] = left;
+	headset_felt[1] = right;
+	headset_sounds++;
+}
+} // namespace Libs::Vr
+
 #define SDL_GetTicks                Fake::GetTicks
 #define SDL_InitSubSystem           Fake::InitSubSystem
 #define SDL_QuitSubSystem           Fake::QuitSubSystem
@@ -273,7 +308,11 @@ bool SendGamepadEffect(SDL_Gamepad* pad, const void* data, int size) {
 #define SDL_GetGamepadType          Fake::GetGamepadType
 #define SDL_GetGamepadVendor        Fake::GetGamepadVendor
 #define SDL_GetGamepadProduct       Fake::GetGamepadProduct
-#define SDL_GetGamepadSerial        Fake::GetGamepadSerial
+#define SDL_GetGamepadSerial           Fake::GetGamepadSerial
+#define SDL_GetGamepadPath             Fake::GetGamepadPath
+#define KYTY_TEST_HEADPHONES_CONNECTED Fake::HeadphonesConnected
+#define KYTY_TEST_PAD_SOUND_CARD       Fake::PadSoundCard
+#define KYTY_TEST_DEVICE_CARD          Fake::DeviceCard
 #define SDL_GetTicksNS              Fake::GetTicksNS
 #undef SDL_CreateThread
 #define SDL_CreateThread              Fake::CreateThread
@@ -292,6 +331,16 @@ bool SendGamepadEffect(SDL_Gamepad* pad, const void* data, int size) {
 #include "libs/dualSenseBluetooth.cpp"
 #include "libs/dualSenseHaptics.cpp"
 #include "libs/audio.cpp"
+
+// audio.cpp asks for an output with ceiling channels (audioHeights.cpp); there is none in this test.
+namespace Libs::Audio {
+bool HeightsHost(bool /*refresh*/) {
+	return false;
+}
+std::unique_ptr<HeightsStream> OpenHeightsStream(uint32_t /*freq*/) {
+	return nullptr;
+}
+} // namespace Libs::Audio
 #undef SDL_GetTicks
 #undef SDL_InitSubSystem
 #undef SDL_QuitSubSystem
@@ -323,6 +372,10 @@ bool SendGamepadEffect(SDL_Gamepad* pad, const void* data, int size) {
 #undef SDL_GetGamepadConnectionState
 
 namespace Libs::Controller {
+bool headset_in_use = false;
+bool HeadsetPadsInUse() {
+	return headset_in_use;
+}
 int GetActiveControllerId() {
 	return active_controller;
 }
@@ -382,11 +435,14 @@ struct Fixture {
 		opened_hid_pad                 = 0;
 		hid_reports.clear();
 		default_stream      = nullptr;
-		fail_default_resume = false;
+		fail_default_resume  = false;
+		headphones_connected = false;
+		pad_cards.clear();
+		device_cards.clear();
 		active_controller   = 1;
 		speaker_scale = vibration_scale = 1.0f;
 		now                 = 1000;
-		opens = rumble_calls = 0;
+		opens = rumble_calls = rumble_reports = 0;
 		fail_open = fail_resume = false;
 		actual_channels         = 4;
 	}
@@ -450,6 +506,36 @@ void TestFormatsAndVolume() {
 	ExpectPcm({0, 0, 0.1f, 0.2f, 0, 0, 0.3f, 0.4f});
 }
 
+// The headset's controllers are in the player's hands: they get what the sound feels like, the pad on the table silence at the
+// same pace, and each port goes on with its own sound.
+void TestHeadsetFeelsTheSound() {
+	Fixture f;
+	auto    port = Open(), other = Open();
+	Libs::Controller::headset_in_use = true;
+	std::array<float, 512> tone {}, silence {};
+	for (size_t i = 0; i < 256; i++) {
+		tone[i * 2] = std::sin(6.2831853f * 200.0f * static_cast<float>(i) / 48000.0f);
+	}
+	const auto& felt = Libs::Vr::headset_felt;
+	for (int i = 0; i < 4; i++) {
+		Queue(port, tone.data(), 256);
+		Check(felt[0].strength > 0.4f && felt[1].strength == 0.0f, "the headset's controllers do not feel the title's sound on its side");
+		Queue(other, silence.data(), 256);
+		Check(felt[0].strength == 0.0f && felt[1].strength == 0.0f, "one port's sound is felt in another's");
+	}
+	Check(Libs::Vr::headset_sounds == 8 && !streams.empty(), "a piece was left out, or the pad's output did not go on");
+	std::array<float, 256 * 4> pulled {};
+	Check(SDL_GetAudioStreamData(streams.front(), pulled.data(), sizeof(pulled)) == sizeof(pulled), "the pad gets no sound at its pace");
+	Check(std::all_of(pulled.begin(), pulled.end(), [](float v) { return v == 0.0f; }), "the pad on the table shakes as well");
+	// The speaker is not felt.
+	auto speaker = Open(true);
+	Queue(speaker, tone.data(), 256);
+	Check(Libs::Vr::headset_sounds == 8, "the pad speaker's sound went to the headset's controllers");
+	Libs::Controller::headset_in_use = false;
+	Queue(port, tone.data(), 256);
+	Check(Libs::Vr::headset_sounds == 8, "the headset's controllers shake while the player has the pad");
+}
+
 void TestDiscoveryAndHotplug() {
 	Fixture f;
 	devices   = {{10, "DualSense Wireless Controller", 2}, {20, "Other speakers", 4}};
@@ -503,6 +589,33 @@ void TestRumbleFallbackGains() {
 	Check(pad_rumble[2].large == 32767 && pad_rumble[2].small == 0, "rumble within 50 ms was not held back");
 	queue({0.0f, 0.25f});
 	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 16383, "rumble after 50 ms did not go out");
+}
+
+void TestRumbleFallbackWireless() {
+	Fixture f;
+	wireless  = true;
+	auto port = Open();
+	// A wireless pad gets rumble made from haptics at most every 100 ms, in 16 steps per motor.
+	const auto queue = [&](uint64_t after_ms, std::array<float, 2> gains) {
+		now += after_ms;
+		(void)Haptics::Queue(port.get(), 2, pcm.data(), 2, 2, true, unity.data(), 1.0f, gains.data());
+	};
+	queue(51, {0.0f, 0.25f});
+	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 17476 && rumble_reports == 1,
+	      "wireless rumble is not in 16 steps");
+	queue(51, {0.4f, 0.0f});
+	Check(pad_rumble[2].small == 17476 && rumble_reports == 1, "wireless rumble within 100 ms was not held back");
+	queue(51, {0.4f, 0.0f});
+	Check(pad_rumble[2].large == 26214 && pad_rumble[2].small == 0 && rumble_reports == 2,
+	      "wireless rumble after 100 ms did not go out");
+	// A value in the same step sends no new report.
+	queue(101, {0.41f, 0.0f});
+	Check(pad_rumble[2].large == 26214 && rumble_reports == 2 && rumble.duration == 150,
+	      "a value in the same step sent a report");
+	// Silence still stops the motors at once.
+	queue(1, {0.0f, 0.0f});
+	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 0 && rumble_reports == 3,
+	      "wireless rumble did not stop at once");
 }
 
 void TestRumbleFallbackSwitch() {
@@ -563,6 +676,34 @@ void TestSpeaker() {
 	Check(effects[3] == routed, "reopened speaker port was not routed");
 	Haptics::Shutdown();
 	Check(effects[3][0] == 0x80 && effects[3][7] == 0, "shutdown left the speaker routed");
+}
+
+void TestSpeakerWithHeadphones() {
+	Fixture f;
+	headphones_connected = true;
+	auto speaker         = Open(true);
+	Check(Haptics::Queue(speaker.get(), 1, pcm.data(), 2, 2, true, unity.data()) != 0,
+	      "speaker port did not open with headphones connected");
+	Check(effects[1][0] == 0x80 && effects[1][1] == 0x00 && effects[1][7] == 0x00 && effects[1][37] == 0x00,
+	      "headphones were muted when plugged in");
+	// Unplug mid-stream: after the check interval, switch to the internal speaker with +6 dB preamp.
+	headphones_connected = false;
+	now += 2001;
+	Check(Haptics::Queue(speaker.get(), 1, pcm.data(), 2, 2, true, unity.data()) != 0,
+	      "speaker port dropped after unplugging headphones");
+	Check(effects[1][0] == 0xa0 && effects[1][1] == 0x80 && effects[1][5] == 0x64 &&
+	          effects[1][7] == 0x30 && effects[1][37] == 0x02,
+	      "unplugging headphones did not route back to the internal speaker");
+	// Plug headphones back in mid-stream: unmute headphones again.
+	headphones_connected = true;
+	now += 2001;
+	Check(Haptics::Queue(speaker.get(), 1, pcm.data(), 2, 2, true, unity.data()) != 0,
+	      "speaker port dropped after replugging headphones");
+	Check(effects[1][0] == 0x80 && effects[1][1] == 0x00 && effects[1][7] == 0x00 && effects[1][37] == 0x00,
+	      "replugging headphones left them muted");
+	speaker.reset();
+	Haptics::Shutdown();
+	Check(effects[1][0] == 0x80 && effects[1][7] == 0x00, "shutdown left headphones muted");
 }
 
 void TestSpeakerUnplug() {
@@ -752,6 +893,38 @@ void TestSpeakerRequiresUnambiguousUsbDevice() {
 	wireless = true;
 	Check(queue() == 0 && streams.empty() && effects[1][7] == 0,
 	      "USB to Bluetooth change retained the USB speaker");
+}
+
+// Several wired DualSenses (#94): player 1's plays on its own sound device, and nowhere while that is not known.
+void TestSeveralUsbPads() {
+	Fixture f;
+	auto    speaker = Open(true);
+	auto    haptics = Open();
+	auto    queue   = [&](auto& stream) {
+		return Haptics::Queue(stream.get(), active_controller, pcm.data(), 2, 2, true, unity.data());
+	};
+	const auto first = devices.at(0).id;
+	devices.push_back({20, "DualSense Wireless Controller", 4});
+	connected_pads = {1, 3};
+	device_cards   = {{first, 2}, {20, 1}};
+	pad_cards      = {{3, 1}};
+	Check(queue(speaker) == 0 && streams.empty(), "a pad without a known sound card played on some device");
+	pad_cards = {{1, 1}, {3, 2}};
+	now += 2001;
+	Check(queue(speaker) != 0 && opened_device == 20 && effects[1][7] == 0x30, "the speaker did not play on the pad's own device");
+	Check(queue(haptics) != 0 && opened_device == 20, "the haptics did not play on the pad's own device");
+	// The player goes on with the other pad.
+	active_controller = 3;
+	Check(queue(speaker) != 0 && opened_device == first && effects[3][7] == 0x30 && effects[1][7] == 0, "the speaker did not follow the player's pad");
+	// The second pad is taken off: the one that is left needs no card.
+	pad_cards.clear();
+	device_cards.clear();
+	devices        = {{20, "DualSense Wireless Controller", 4}};
+	connected_pads = {1};
+	active_controller = 1;
+	now += 2001;
+	const int before = opens;
+	Check(queue(haptics) != 0 && opens == before, "the pad that was left lost its haptics, or they were opened anew");
 }
 
 void TestBluetoothAudioAndIdentity() {
@@ -1354,13 +1527,17 @@ int main() {
 	TestBluetoothAudioSpeakerRouting();
 	TestAudioDefaultResumeFailure();
 	TestFormatsAndVolume();
+	TestHeadsetFeelsTheSound();
 	TestDiscoveryAndHotplug();
 	TestRumbleFallbackGains();
 	TestRumbleFallbackSwitch();
+	TestRumbleFallbackWireless();
 	TestSpeaker();
 	TestSpeakerUnplug();
+	TestSpeakerWithHeadphones();
 	TestSpeakerSwitchAndFailures();
 	TestSpeakerRequiresUnambiguousUsbDevice();
+	TestSeveralUsbPads();
 	TestBluetoothAudioAndIdentity();
 	TestBluetoothFailureFallsBack();
 	TestBluetoothFormatsAndRoutingFailure();

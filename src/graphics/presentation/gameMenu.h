@@ -24,14 +24,13 @@ namespace Libs::Graphics {
 bool ProcessGameMenuInput(const SDL_Event& event);
 
 [[nodiscard]] bool     GameMenuOpen() noexcept;
-// menu V2, window thread, after ProcessGameMenuInput: 1 the menu has just opened (the game is to see every pad at
+// Window thread, after ProcessGameMenuInput: 1 the menu has just opened (the game is to see every pad at
 // rest), 2 it has just closed (the game is to see the sticks and triggers as they are now), 0 nothing to do. Once each.
 [[nodiscard]] int      TakeGameMenuPadSync() noexcept;
 [[nodiscard]] uint64_t GameMenuRevision() noexcept;
-// menu V2 is on (the default; read once). The overlay then loads the menu's font and hands it over (null: ImGui's own font).
-[[nodiscard]] bool     GameMenuV2() noexcept;
+// The overlay loads the menu's font and hands it over (null: ImGui's own font).
 void                   SetGameMenuFont(ImFont* font) noexcept;
-// The menu's font (null before SetGameMenuFont or with menu V1): the performance overlay draws with it too.
+// The menu's font (null before SetGameMenuFont): the performance overlay draws with it too.
 [[nodiscard]] ImFont*  GameMenuFont() noexcept;
 // The running game from param.sfo: its name (the trademark signs dropped, past 48 bytes cut at a character), title
 // ID and version; empty until param.sfo has been loaded (read again until then). Present thread.
@@ -46,9 +45,42 @@ struct RunningTitleInfo {
 // Present thread: the overlay is to draw a frame although nothing shows (the menu just closed and its trophy icons
 // are still to be released by the backend).
 [[nodiscard]] bool     GameMenuWantsFrame() noexcept;
+// Present thread, every overlay frame (also when nothing draws): the menu file's move to the image pipeline's keys
+// once at start (Picture::Control::MigrateMenu); the plan file for the Decky plugin (every 5 s when it changed).
+void                   GameMenuTick() noexcept;
+// On unless KYTY_FALLBACK_TICK=0: GameMenuTick also from a present with no overlay and from a direct flip, four
+// times a second at most, so a fallback's notice, the upscaler row's fallback (NativeUpscaler::FallbackTick) and the
+// plan file do not wait for an overlay to show (gaps.md G95). Any thread; a tick that finds another running is skipped.
+// KYTY_FALLBACK_TICK=2: the same four ticks a second from a thread of their own (kyty-menu-tick), started by the first
+// call here, so the present and flip threads carry none of it. GameMenuTick logs its cost (KYTY_FALLBACK_TICK_LOG).
+void                   GameMenuIdleTick() noexcept;
 // Present thread, inside the ImGui frame: a PNG decoded and shrunk to px x px (area average), registered with ImGui
 // as a user texture; null when it cannot be decoded. Shared by the menu's trophy list and the trophy popup.
 [[nodiscard]] std::unique_ptr<ImTextureData> DecodeMenuIcon(const std::vector<std::byte>& png, int px);
+
+// The game's message box (Libs::Dialog::SystemDialog, Kind::Message) as one of the menu's dialog cards. Present thread, as DrawGameMenu.
+struct MessageCard {
+	std::string              text;
+	std::vector<std::string> buttons;
+	int                      focus  = 0;
+	float                    bar    = -1.0f; // 0..1: a progress bar
+	float                    scroll = 0.0f;  // pixels
+	std::string              circle;         // what Circle does, for the hint; empty: not said
+};
+struct MessageCardResult {
+	int   hovered    = -1;   // the button under the mouse
+	float max_scroll = 0.0f; // 0: the text fits
+};
+MessageCardResult DrawMessageCard(const MessageCard& message, vk::Extent2D extent);
+// The game's list of saves (Kind::SaveList) in the same style: the rows around the one with the focus, its details under them. Gives the
+// row under the mouse, -1 for none.
+struct SaveCardRow {
+	std::string title;
+	std::string sub_title;
+	std::string detail;
+	std::string when;
+};
+int DrawSaveListCard(const std::string& title, const std::vector<SaveCardRow>& rows, int focus, const std::string& circle, vk::Extent2D extent);
 
 // Present thread, between ImGui::NewFrame() and ImGui::Render().
 void DrawGameMenu(vk::Extent2D extent);

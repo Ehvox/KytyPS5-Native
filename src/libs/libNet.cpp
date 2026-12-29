@@ -8,9 +8,14 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "libs/webClient.h"
+#include "libs/npSessionSignaling.h"
 #include "libs/systemService.h"
 #include "loader/symbolDatabase.h"
 
+#include <fmt/format.h>
+#include <memory>
+#include <functional>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -20,6 +25,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Libs {
@@ -145,6 +151,10 @@ int KYTY_SYSV_ABI NetResolverAbort(int rid, int flags) {
 	return FinishNetCall(Net::NetResolverAbort(rid, flags));
 }
 
+int KYTY_SYSV_ABI NetResolverGetError(int rid, int* result) {
+	return FinishNetCall(Net::NetResolverGetError(rid, result));
+}
+
 int KYTY_SYSV_ABI NetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout,
                                        int retry, int flags) {
 	return FinishNetCall(Net::NetResolverStartNtoa(rid, hostname, addr, timeout, retry, flags));
@@ -263,6 +273,7 @@ LIB_DEFINE(InitNet_1_Net) {
 	LIB_FUNC("C4UgDHHPvdw", LibNet::NetResolverCreate);
 	LIB_FUNC("kJlYH5uMAWI", LibNet::NetResolverDestroy);
 	LIB_FUNC("AzqoBha7js4", LibNet::NetResolverAbort);
+	LIB_FUNC("J5i3hiLJMPk", LibNet::NetResolverGetError);
 	LIB_FUNC("Nd91WaWmG2w", ::Libs::LibKernel::OnHostStack<&LibNet::NetResolverStartNtoa>::Call);
 	LIB_FUNC("RCCY01Xd+58",
 	         ::Libs::LibKernel::OnHostStack<&LibNet::NetResolverStartNtoaMultipleRecords>::Call);
@@ -335,57 +346,139 @@ struct SceHttpUriElement {
 };
 
 struct UriPart {
-	const char* begin = nullptr;
+	const char* begin = nullptr; // nullptr: the text has no such part
 	size_t      len   = 0;
+};
+
+// What sceHttpUriParse finds in a text. A part the text does not have is empty.
+struct UriPieces {
+	UriPart  scheme;
+	UriPart  username;
+	UriPart  password;
+	UriPart  hostname;
+	UriPart  path;
+	UriPart  query;    // with its '?'
+	UriPart  fragment; // with its '#'
+	uint16_t port   = 0;
+	bool     opaque = true; // no "//"
 };
 
 static bool IsUriSchemeChar(char c, bool first) {
 	const auto ch = static_cast<unsigned char>(c);
-	return first ? std::isalpha(ch) != 0
-	             : (std::isalnum(ch) != 0 || c == '+' || c == '-' || c == '.');
+	return std::isalpha(ch) != 0 || c == '+' || c == '-' || c == '.' || (!first && std::isdigit(ch) != 0);
+}
+
+static bool IsUriHostChar(char c, bool first) {
+	return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '_' || (c == '.' && !first);
+}
+
+// RFC 3986, userinfo
+static bool IsUriUserChar(char c) {
+	return c != '\0' && (std::isalnum(static_cast<unsigned char>(c)) != 0 || std::strchr("-._~!$&'()*+,;=:%", c) != nullptr);
+}
+
+// The port a scheme stands for; the console looks at the scheme's first letters only (httpsx: 443).
+static uint16_t DefaultUriPort(std::string_view scheme) {
+	const auto starts_with = [scheme](std::string_view word) {
+		return scheme.size() >= word.size() &&
+		       std::equal(word.begin(), word.end(), scheme.begin(), [](char w, char c) { return w == (c >= 'A' && c <= 'Z' ? c + 32 : c); });
+	};
+	return starts_with("https") ? 443 : starts_with("http") ? 80 : 0;
+}
+
+// Splits a text as a PS5 does (13.60, a payload process: orezraey's measurements, AnyPS5 PR 9058). Scheme and "//" may both be missing; what
+// follows is a user, a host and a port in any case (mailto:a@b has the user a), and the first byte that cannot be in a host name starts the
+// path, so "not a url" is the host "not" and the path " a url".
+// Not followed: the console takes "/./" and "/../" out of the path and the brackets off an IPv6 host; both stay here.
+static bool SplitUri(const char* text, UriPieces* uri) {
+	const char* cursor = text;
+
+	if (IsUriSchemeChar(*cursor, true)) {
+		const char* end = cursor;
+		while (IsUriSchemeChar(*end, false)) {
+			end++;
+		}
+		if (*end == ':') {
+			uri->scheme = {cursor, static_cast<size_t>(end - cursor)};
+			cursor      = end + 1;
+		}
+	}
+
+	if (cursor[0] == '/' && cursor[1] == '/') {
+		uri->opaque = false;
+		cursor += 2;
+	}
+
+	const char* user_end = cursor;
+	while (IsUriUserChar(*user_end)) {
+		user_end++;
+	}
+	if (*user_end == '@') {
+		const auto* colon = static_cast<const char*>(std::memchr(cursor, ':', static_cast<size_t>(user_end - cursor)));
+		uri->username     = {cursor, static_cast<size_t>((colon != nullptr ? colon : user_end) - cursor)};
+		if (colon != nullptr) {
+			uri->password = {colon + 1, static_cast<size_t>(user_end - colon - 1)};
+		}
+		cursor = user_end + 1;
+	}
+
+	const char* host = cursor;
+	if (*cursor == '[') {
+		while (*cursor != '\0' && *cursor != ']' && *cursor != '/' && *cursor != '?' && *cursor != '#') {
+			cursor++;
+		}
+		if (*cursor != ']') {
+			return false;
+		}
+		cursor++;
+	} else {
+		while (IsUriHostChar(*cursor, cursor == host)) {
+			cursor++;
+		}
+	}
+	if (cursor != host) {
+		uri->hostname = {host, static_cast<size_t>(cursor - host)};
+	}
+
+	uri->port = DefaultUriPort({uri->scheme.begin != nullptr ? uri->scheme.begin : "", uri->scheme.len});
+	if (*cursor == ':') {
+		// At most five digits up to a '/' or the end; 65536 is taken and becomes 0; none is the default.
+		const char* digits = ++cursor;
+		uint32_t    port   = 0;
+		while (std::isdigit(static_cast<unsigned char>(*cursor)) != 0 && cursor - digits < 5) {
+			port = port * 10u + static_cast<uint32_t>(*cursor++ - '0');
+		}
+		if ((*cursor != '/' && *cursor != '\0') || port > 65536u) {
+			return false;
+		}
+		if (cursor != digits) {
+			uri->port = static_cast<uint16_t>(port);
+		}
+	}
+
+	const auto part_until = [&cursor](const char* ends) {
+		const char* begin = cursor;
+		while (*cursor != '\0' && std::strchr(ends, *cursor) == nullptr) {
+			cursor++;
+		}
+		return cursor != begin ? UriPart {begin, static_cast<size_t>(cursor - begin)} : UriPart {};
+	};
+	uri->path = part_until("?#");
+	if (*cursor == '?') {
+		uri->query = part_until("#");
+	}
+	uri->fragment = part_until("");
+	return true;
 }
 
 static char* CopyUriPart(char*& dst, const UriPart& part) {
-	if (part.begin == nullptr) {
-		return nullptr;
-	}
-
 	auto* out = dst;
-	std::memcpy(out, part.begin, part.len);
+	if (part.len != 0) {
+		std::memcpy(out, part.begin, part.len);
+	}
 	out[part.len] = '\0';
 	dst += part.len + 1;
 	return out;
-}
-
-static int ParseEmptyUri(SceHttpUriElement* out, void* pool, size_t* require, size_t prepare) {
-	constexpr size_t needed = 4;
-
-	if (require != nullptr) {
-		*require = needed;
-	}
-
-	if (out != nullptr) {
-		std::memset(out, 0, sizeof(*out));
-		out->opaque = 1;
-	}
-
-	if (out != nullptr && pool != nullptr) {
-		if (prepare != 0 && prepare < needed) {
-			return HTTP_ERROR_OUT_OF_MEMORY;
-		}
-
-		auto* dst        = static_cast<char*>(pool);
-		out->scheme      = dst++;
-		out->hostname    = dst++;
-		out->path        = dst++;
-		out->query       = dst;
-		out->scheme[0]   = '\0';
-		out->hostname[0] = '\0';
-		out->path[0]     = '\0';
-		out->query[0]    = '\0';
-	}
-
-	return 0;
 }
 
 static int KYTY_SYSV_ABI HttpUriParse(SceHttpUriElement* out, const char* src_url, void* pool,
@@ -406,145 +499,18 @@ static int KYTY_SYSV_ABI HttpUriParse(SceHttpUriElement* out, const char* src_ur
 		return HTTP_ERROR_INVALID_VALUE;
 	}
 
-	if (src_url[0] == '\0') {
-		return ParseEmptyUri(out, pool, require, prepare);
-	}
-
-	UriPart  scheme {};
-	UriPart  username {};
-	UriPart  password {};
-	UriPart  hostname {};
-	UriPart  path {};
-	UriPart  query {};
-	UriPart  fragment {};
-	auto     opaque = false;
-	uint16_t port   = 0;
-
-	const char* cursor = src_url;
-	if (!IsUriSchemeChar(*cursor, true)) {
+	UriPieces uri;
+	if (!SplitUri(src_url, &uri)) {
 		return HTTP_ERROR_INVALID_URL;
 	}
 
-	while (*cursor != '\0' && *cursor != ':') {
-		if (!IsUriSchemeChar(*cursor, false)) {
-			return HTTP_ERROR_INVALID_URL;
-		}
-		cursor++;
-	}
-
-	if (*cursor != ':') {
-		return HTTP_ERROR_INVALID_URL;
-	}
-
-	scheme = {src_url, static_cast<size_t>(cursor - src_url)};
-	cursor++;
-
-	if (cursor[0] == '/' && cursor[1] == '/') {
-		cursor += 2;
-		const char* authority     = cursor;
-		const char* authority_end = authority;
-		while (*authority_end != '\0' && *authority_end != '/' && *authority_end != '?' &&
-		       *authority_end != '#') {
-			authority_end++;
-		}
-
-		const char* host_begin = authority;
-		for (const char* p = authority; p < authority_end; p++) {
-			if (*p == '@') {
-				const char* colon = static_cast<const char*>(
-				    std::memchr(authority, ':', static_cast<size_t>(p - authority)));
-				if (colon != nullptr) {
-					username = {authority, static_cast<size_t>(colon - authority)};
-					password = {colon + 1, static_cast<size_t>(p - colon - 1)};
-				} else {
-					username = {authority, static_cast<size_t>(p - authority)};
-				}
-				host_begin = p + 1;
-			}
-		}
-
-		const char* host_end   = authority_end;
-		const char* port_begin = nullptr;
-		if (host_begin < authority_end && *host_begin == '[') {
-			const char* close = static_cast<const char*>(
-			    std::memchr(host_begin, ']', static_cast<size_t>(authority_end - host_begin)));
-			if (close == nullptr) {
-				return HTTP_ERROR_INVALID_URL;
-			}
-			host_end = close + 1;
-			if (host_end < authority_end && *host_end == ':') {
-				port_begin = host_end + 1;
-			}
-		} else {
-			for (const char* p = host_begin; p < authority_end; p++) {
-				if (*p == ':') {
-					host_end   = p;
-					port_begin = p + 1;
-					break;
-				}
-			}
-		}
-
-		if (host_begin < host_end) {
-			hostname = {host_begin, static_cast<size_t>(host_end - host_begin)};
-		}
-
-		if (port_begin != nullptr) {
-			if (port_begin == authority_end) {
-				return HTTP_ERROR_INVALID_URL;
-			}
-
-			uint32_t port_value = 0;
-			for (const char* p = port_begin; p < authority_end; p++) {
-				if (std::isdigit(static_cast<unsigned char>(*p)) == 0) {
-					return HTTP_ERROR_INVALID_URL;
-				}
-				port_value = port_value * 10u + static_cast<uint32_t>(*p - '0');
-				if (port_value > 65535u) {
-					return HTTP_ERROR_INVALID_URL;
-				}
-			}
-			port = static_cast<uint16_t>(port_value);
-		}
-
-		cursor = authority_end;
-	} else {
-		opaque = true;
-	}
-
-	const char* path_begin = cursor;
-	while (*cursor != '\0' && *cursor != '?' && *cursor != '#') {
-		cursor++;
-	}
-	if (cursor > path_begin) {
-		path = {path_begin, static_cast<size_t>(cursor - path_begin)};
-	}
-
-	if (*cursor == '?') {
-		const char* query_begin = cursor;
-		cursor++;
-		while (*cursor != '\0' && *cursor != '#') {
-			cursor++;
-		}
-		query = {query_begin, static_cast<size_t>(cursor - query_begin)};
-	}
-
-	if (*cursor == '#') {
-		const char* fragment_begin = cursor;
-		while (*cursor != '\0') {
-			cursor++;
-		}
-		fragment = {fragment_begin, static_cast<size_t>(cursor - fragment_begin)};
-	}
-
+	// Every part has its place in the pool, an absent one the byte of its end.
 	size_t needed = 0;
-	for (const auto& part: {scheme, username, password, hostname, path, query, fragment}) {
-		if (part.begin != nullptr) {
-			needed += part.len + 1;
-		}
+	for (const auto& part: {uri.scheme, uri.username, uri.password, uri.hostname, uri.path, uri.query, uri.fragment}) {
+		needed += part.len + 1;
 	}
-	if (query.begin == nullptr) {
-		needed += 1;
+	if (pool != nullptr && prepare < needed) {
+		return HTTP_ERROR_OUT_OF_MEMORY; // require keeps its value, as on a PS5
 	}
 
 	if (require != nullptr) {
@@ -553,28 +519,19 @@ static int KYTY_SYSV_ABI HttpUriParse(SceHttpUriElement* out, const char* src_ur
 
 	if (out != nullptr) {
 		std::memset(out, 0, sizeof(*out));
-		out->opaque = opaque ? 1 : 0;
-		out->port   = port;
+		out->opaque = uri.opaque ? 1 : 0;
+		out->port   = uri.port;
 	}
 
 	if (out != nullptr && pool != nullptr) {
-		if (prepare != 0 && prepare < needed) {
-			return HTTP_ERROR_OUT_OF_MEMORY;
-		}
-
 		auto* dst     = static_cast<char*>(pool);
-		out->scheme   = CopyUriPart(dst, scheme);
-		out->username = CopyUriPart(dst, username);
-		out->password = CopyUriPart(dst, password);
-		out->hostname = CopyUriPart(dst, hostname);
-		out->path     = CopyUriPart(dst, path);
-		if (query.begin == nullptr) {
-			out->query    = dst++;
-			out->query[0] = '\0';
-		} else {
-			out->query = CopyUriPart(dst, query);
-		}
-		out->fragment = CopyUriPart(dst, fragment);
+		out->scheme   = CopyUriPart(dst, uri.scheme);
+		out->username = CopyUriPart(dst, uri.username);
+		out->password = CopyUriPart(dst, uri.password);
+		out->hostname = CopyUriPart(dst, uri.hostname);
+		out->path     = CopyUriPart(dst, uri.path);
+		out->query    = CopyUriPart(dst, uri.query);
+		out->fragment = CopyUriPart(dst, uri.fragment);
 	}
 
 	return 0;
@@ -601,21 +558,22 @@ static int KYTY_SYSV_ABI HttpUriEscape(char* out, size_t* require, size_t prepar
 		needed += is_unreserved(*p) ? 1 : 3;
 	}
 
-	if (require != nullptr) {
+	static constexpr char HEX[] = "0123456789ABCDEF";
+	auto*                 dst   = out;
+	const bool            fits  = out == nullptr || prepare >= needed;
+	if (fits && require != nullptr) {
 		*require = needed;
 	}
-
 	if (out == nullptr) {
 		return 0;
 	}
 
-	if (prepare < needed) {
-		return HTTP_ERROR_OUT_OF_MEMORY;
-	}
-
-	static constexpr char HEX[] = "0123456789ABCDEF";
-	auto*                 dst   = out;
 	for (const auto* p = reinterpret_cast<const unsigned char*>(in); *p != 0; p++) {
+		// A buffer that is too small gets the characters that fit, without an end, and the size stays the caller's
+		// (a PS5 Pro 11.60, our own probe).
+		if (!fits && static_cast<size_t>(dst - out) + (is_unreserved(*p) ? 1 : 3) > prepare) {
+			return HTTP_ERROR_OUT_OF_MEMORY;
+		}
 		if (is_unreserved(*p)) {
 			*dst++ = static_cast<char>(*p);
 		} else {
@@ -623,6 +581,9 @@ static int KYTY_SYSV_ABI HttpUriEscape(char* out, size_t* require, size_t prepar
 			*dst++ = HEX[(*p >> 4u) & 0x0fu];
 			*dst++ = HEX[*p & 0x0fu];
 		}
+	}
+	if (!fits) { // only the end has no room
+		return HTTP_ERROR_OUT_OF_MEMORY;
 	}
 	*dst = '\0';
 
@@ -667,12 +628,14 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 
 	// No component bits preserves the legacy full-URI build.
 	const uint32_t parts         = (option & BUILD_WITH_ALL) == 0 ? BUILD_WITH_ALL : option;
+	const auto     present       = [](const char* part) { return part != nullptr && part[0] != '\0'; };
 	const bool     hierarchical  = src_element->opaque == 0 && src_element->hostname != nullptr;
-	const bool     with_hostname = (parts & BUILD_WITH_HOSTNAME) != 0 && hierarchical;
+	const bool     has_host      = hierarchical || present(src_element->hostname);
+	const bool     with_hostname = (parts & BUILD_WITH_HOSTNAME) != 0 && has_host;
 
 	std::string uri;
 	if ((parts & BUILD_WITH_SCHEME) != 0) {
-		if (src_element->scheme != nullptr) {
+		if (present(src_element->scheme)) {
 			uri.append(src_element->scheme);
 			uri.push_back(':');
 		}
@@ -682,8 +645,8 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 		}
 	}
 
-	const bool with_username = (parts & BUILD_WITH_USERNAME) != 0 && src_element->username != nullptr;
-	const bool with_password = (parts & BUILD_WITH_PASSWORD) != 0 && src_element->password != nullptr;
+	const bool with_username = (parts & BUILD_WITH_USERNAME) != 0 && present(src_element->username);
+	const bool with_password = (parts & BUILD_WITH_PASSWORD) != 0 && present(src_element->password);
 	if (with_username) {
 		uri.append(src_element->username);
 	}
@@ -699,7 +662,9 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 		}
 		uri.append(src_element->hostname);
 	}
-	if ((parts & BUILD_WITH_PORT) != 0 && hierarchical && src_element->port != 0) {
+	// sceHttpUriParse fills in the scheme's own port when the text names none; the built text does not name it either.
+	const auto default_port = DefaultUriPort(src_element->scheme != nullptr ? src_element->scheme : "");
+	if ((parts & BUILD_WITH_PORT) != 0 && has_host && src_element->port != 0 && src_element->port != default_port) {
 		if (with_hostname) {
 			uri.push_back(':');
 		}
@@ -757,6 +722,7 @@ LIB_DEFINE(InitNet_1_Http) {
 	LIB_FUNC("EY28T2bkN7k", Http::HttpAddRequestHeader);
 	LIB_FUNC("1e2BNwI-XzE", Http::HttpSendRequest);
 	LIB_FUNC("hvG6GfBMXg8", Http::HttpAbortRequest);
+	LIB_FUNC("P5pdoykPYTk", Http::HttpReadData);
 	LIB_FUNC("qISjDHrxONc", Http::HttpWaitRequest);
 	LIB_FUNC("0a2TBNfE3BU", Http::HttpGetStatusCode);
 	LIB_FUNC("aCYPMSUIaP8", Http::HttpGetAllResponseHeaders);
@@ -798,7 +764,7 @@ constexpr int HTTP2_ERROR_INVALID_VALUE = -2122640898; /* 0x817B11FE */
 
 struct Http2Options {
 	bool     auth_enabled               = false;
-	bool     auto_redirect              = false;
+	bool     auto_redirect              = true;
 	bool     inflate_gzip               = false;
 	uint32_t ssl_options                = 0;
 	uint32_t resolve_timeout_us         = 0;
@@ -849,6 +815,7 @@ struct Http2Request {
 	size_t                                           read_offset  = 0;
 	int                                              async_result = HTTP2_ERROR_BEFORE_SEND;
 	int                                              async_event  = 0;
+	std::shared_ptr<Network::Web::Call>              call; // on its way, until Http2Settle took its answer
 	Http2Options                                     options;
 };
 
@@ -877,6 +844,8 @@ static int g_http2_next_request_id  = 1;
 static std::map<int, Http2Context>  g_http2_contexts;
 static std::map<int, Http2Template> g_http2_templates;
 static std::map<int, Http2Request>  g_http2_requests;
+// Guards the maps; not held while a request is waited for.
+static std::mutex                   g_http2_mutex;
 
 static Http2Options* GetHttp2Options(int id) {
 	auto request = g_http2_requests.find(id);
@@ -895,6 +864,7 @@ static Http2Options* GetHttp2Options(int id) {
 static int KYTY_SYSV_ABI Http2Init(int libnet_mem_id, int libssl_ctx_id, size_t pool_size,
                                    int max_concurrent_request) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t libnet_mem_id          = %d\n"
 	     "\t libssl_ctx_id          = %d\n"
@@ -911,6 +881,7 @@ static int KYTY_SYSV_ABI Http2Init(int libnet_mem_id, int libssl_ctx_id, size_t 
 static int KYTY_SYSV_ABI Http2CreateTemplate(int lib_http2_ctx_id, const char* user_agent,
                                              int http_ver, int is_auto_proxy_conf) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t lib_http2_ctx_id   = %d\n", lib_http2_ctx_id);
 	LOGF("\t user_agent         = %s\n", user_agent != nullptr ? user_agent : "(null)");
@@ -930,6 +901,7 @@ static int KYTY_SYSV_ABI Http2CreateTemplate(int lib_http2_ctx_id, const char* u
 
 static int KYTY_SYSV_ABI Http2DeleteTemplate(int tmpl_id) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t tmpl_id = %d\n", tmpl_id);
 
@@ -953,6 +925,7 @@ static int KYTY_SYSV_ABI Http2DeleteTemplate(int tmpl_id) {
 
 static int KYTY_SYSV_ABI Http2Term(int lib_http2_ctx_id) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t lib_http2_ctx_id = %d\n", lib_http2_ctx_id);
 
@@ -984,6 +957,7 @@ static int KYTY_SYSV_ABI Http2Term(int lib_http2_ctx_id) {
 
 static int KYTY_SYSV_ABI Http2GetMemoryPoolStats(int lib_http2_ctx_id, Http2MemoryPoolStats* stats) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	if (stats == nullptr) {
 		return HTTP2_ERROR_INVALID_VALUE;
@@ -1002,6 +976,7 @@ static int KYTY_SYSV_ABI Http2GetMemoryPoolStats(int lib_http2_ctx_id, Http2Memo
 static int KYTY_SYSV_ABI Http2CreateRequestWithURL(int tmpl_id, const char* method, const char* url,
                                                    uint64_t content_length) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t tmpl_id        = %d\n", tmpl_id);
 	LOGF("\t method         = %s\n", method != nullptr ? method : "(null)");
@@ -1025,6 +1000,7 @@ static int KYTY_SYSV_ABI Http2CreateRequestWithURL(int tmpl_id, const char* meth
 static int KYTY_SYSV_ABI Http2AddRequestHeader(int id, const char* name, const char* value,
                                                uint32_t mode) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id    = %d\n", id);
 	LOGF("\t name  = %s\n", name != nullptr ? name : "(null)");
@@ -1047,6 +1023,7 @@ static int KYTY_SYSV_ABI Http2AddRequestHeader(int id, const char* name, const c
 
 static int KYTY_SYSV_ABI Http2SetRequestContentLength(int id, uint64_t content_length) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id             = %d\n", id);
 	LOGF("\t content_length = %" PRIu64 "\n", content_length);
@@ -1063,6 +1040,7 @@ static int KYTY_SYSV_ABI Http2SetRequestContentLength(int id, uint64_t content_l
 
 static int KYTY_SYSV_ABI Http2SetAuthEnabled(int id, int is_enable) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id        = %d\n", id);
 	LOGF("\t is_enable = %d\n", is_enable);
@@ -1079,6 +1057,7 @@ static int KYTY_SYSV_ABI Http2SetAuthEnabled(int id, int is_enable) {
 
 static int KYTY_SYSV_ABI Http2SetAutoRedirect(int id, int enable) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id     = %d\n", id);
 	LOGF("\t enable = %d\n", enable);
@@ -1095,6 +1074,7 @@ static int KYTY_SYSV_ABI Http2SetAutoRedirect(int id, int enable) {
 
 static int KYTY_SYSV_ABI Http2SetInflateGZIPEnabled(int id, int enable) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id     = %d\n", id);
 	LOGF("\t enable = %d\n", enable);
@@ -1111,6 +1091,7 @@ static int KYTY_SYSV_ABI Http2SetInflateGZIPEnabled(int id, int enable) {
 
 static int KYTY_SYSV_ABI Http2SslEnableOption(int id, uint32_t ssl_flags) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id        = %d\n", id);
 	LOGF("\t ssl_flags = 0x%08" PRIx32 "\n", ssl_flags);
@@ -1127,6 +1108,7 @@ static int KYTY_SYSV_ABI Http2SslEnableOption(int id, uint32_t ssl_flags) {
 
 static int KYTY_SYSV_ABI Http2SslDisableOption(int id, uint32_t ssl_flags) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id        = %d\n", id);
 	LOGF("\t ssl_flags = 0x%08" PRIx32 "\n", ssl_flags);
@@ -1143,6 +1125,7 @@ static int KYTY_SYSV_ABI Http2SslDisableOption(int id, uint32_t ssl_flags) {
 
 static int KYTY_SYSV_ABI Http2SetSslCallback(int id, void* cb_func, void* user_arg) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id       = %d\n", id);
 	LOGF("\t cb_func  = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(cb_func));
@@ -1161,6 +1144,7 @@ static int KYTY_SYSV_ABI Http2SetSslCallback(int id, void* cb_func, void* user_a
 
 static int KYTY_SYSV_ABI Http2SetRedirectCallback(int id, void* cb_func, void* user_arg) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id       = %d\n", id);
 	LOGF("\t cb_func  = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(cb_func));
@@ -1179,6 +1163,7 @@ static int KYTY_SYSV_ABI Http2SetRedirectCallback(int id, void* cb_func, void* u
 
 static int KYTY_SYSV_ABI Http2SetConnectTimeOut(int id, uint32_t usec) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
@@ -1195,6 +1180,7 @@ static int KYTY_SYSV_ABI Http2SetConnectTimeOut(int id, uint32_t usec) {
 
 static int KYTY_SYSV_ABI Http2SetConnectionWaitTimeOut(int id, uint32_t usec) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
@@ -1211,6 +1197,7 @@ static int KYTY_SYSV_ABI Http2SetConnectionWaitTimeOut(int id, uint32_t usec) {
 
 static int KYTY_SYSV_ABI Http2SetResolveTimeOut(int id, uint32_t usec) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
@@ -1226,11 +1213,13 @@ static int KYTY_SYSV_ABI Http2SetResolveTimeOut(int id, uint32_t usec) {
 }
 
 static int KYTY_SYSV_ABI Http2SetResolveRetry(int, int) {
+	std::unique_lock http2_lock(g_http2_mutex);
 	return 0;
 }
 
 static int KYTY_SYSV_ABI Http2SetTimeOut(int id, uint32_t usec) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
@@ -1247,6 +1236,7 @@ static int KYTY_SYSV_ABI Http2SetTimeOut(int id, uint32_t usec) {
 
 static int KYTY_SYSV_ABI Http2SetSendTimeOut(int id, uint32_t usec) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
@@ -1263,6 +1253,7 @@ static int KYTY_SYSV_ABI Http2SetSendTimeOut(int id, uint32_t usec) {
 
 static int KYTY_SYSV_ABI Http2SetRecvTimeOut(int id, uint32_t usec) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
@@ -1277,8 +1268,71 @@ static int KYTY_SYSV_ABI Http2SetRecvTimeOut(int id, uint32_t usec) {
 	return 0;
 }
 
+// Takes the answer of a request that was really sent, waiting for it when it is not there yet. The request again, or the
+// end when the title deleted it meanwhile.
+static std::map<int, Http2Request>::iterator Http2Settle(std::unique_lock<std::mutex>& lock, int req_id,
+                                                         int64_t microseconds = -1) {
+	auto request = g_http2_requests.find(req_id);
+	if (request == g_http2_requests.end() || !request->second.call) {
+		return request;
+	}
+	const auto call = request->second.call;
+	lock.unlock();
+	const bool done = call->Wait(microseconds);
+	lock.lock();
+	request = g_http2_requests.find(req_id);
+	if (!done || request == g_http2_requests.end() || request->second.call != call) {
+		return request;
+	}
+	auto&       r      = request->second;
+	const auto& answer = call->Get();
+	// Only the timeout's code of this library is known here; it stands for every failure.
+	r.send_result      = answer.failure == Network::Web::Failure::None ? 0 : HTTP2_ERROR_TIMEOUT;
+	r.async_result     = r.send_result;
+	r.status_code      = answer.status;
+	r.response_headers = answer.headers;
+	r.response_body    = answer.body;
+	r.read_offset      = 0;
+	r.call.reset();
+	return request;
+}
+
+// Under g_http2_mutex. false: not allowed, the request ends as a timeout.
+static bool Http2StartWeb(Http2Request& request, const void* post_data, size_t size, std::function<void()> done) {
+	if (!Config::WebRequestsAllowed()) {
+		static std::atomic_uint32_t logged {0};
+		if (logged.fetch_add(1) < 16) {
+			Log::WriteToConsoleAndLog(fmt::format("web request not sent (no internet access for the game): {} {}\n",
+			                                      request.method, Network::Web::ForLog(request.url)));
+		}
+		return false;
+	}
+	const auto         tmpl    = g_http2_templates.find(request.tmpl_id);
+	const Http2Options common  = tmpl != g_http2_templates.end() ? tmpl->second.options : Http2Options {};
+	const auto&        own     = request.options;
+	const auto         seconds = [](uint32_t own_us, uint32_t common_us, uint32_t otherwise_ms) {
+		const uint32_t us = own_us != 0 ? own_us : common_us;
+		return us != 0 ? std::max(us / 1000u, 1u) : otherwise_ms;
+	};
+	Network::Web::Request web;
+	web.method             = request.method;
+	web.url                = request.url;
+	web.user_agent         = tmpl != g_http2_templates.end() ? tmpl->second.user_agent : "";
+	web.headers            = request.headers;
+	web.follow_redirects   = own.auto_redirect && common.auto_redirect;
+	web.inflate            = own.inflate_gzip || common.inflate_gzip;
+	web.connect_timeout_ms = seconds(own.connect_timeout_us, common.connect_timeout_us, 30'000);
+	web.timeout_ms         = seconds(own.timeout_us, common.timeout_us, 120'000);
+	if (post_data != nullptr) {
+		web.body.assign(static_cast<const char*>(post_data), size);
+	}
+	request.call = Network::Web::Start(std::move(web), std::move(done));
+	return true;
+}
+
 static int KYTY_SYSV_ABI Http2SendRequest(int req_id, const void* post_data, size_t size) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id    = %d\n", req_id);
 	LOGF("\t post_data = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(post_data));
@@ -1301,11 +1355,17 @@ static int KYTY_SYSV_ABI Http2SendRequest(int req_id, const void* post_data, siz
 	}
 
 	request->second.send_result = HTTP2_ERROR_TIMEOUT;
+	if (Http2StartWeb(request->second, post_data, size, {})) {
+		request = Http2Settle(http2_lock, req_id);
+		if (request == g_http2_requests.end()) {
+			return HTTP2_ERROR_INVALID_ID;
+		}
+	}
 
 	return request->second.send_result;
 }
 
-// Async operations complete at once; the caller's event queue gets the completion event.
+// The caller's event queue gets the completion event of an async operation: at once, or when a sent request was answered.
 static void Http2TriggerUserEvent(const Http2TriggerUserEventArgs* kqueue_option) {
 	if (kqueue_option != nullptr) {
 		EventQueue::KernelTriggerUserEvent(kqueue_option->eq, kqueue_option->uniq_id,
@@ -1317,6 +1377,7 @@ static int KYTY_SYSV_ABI Http2SendRequestAsync(int req_id, const void* post_data
                                                const Http2TriggerUserEventArgs* kqueue_option,
                                                void* /*option*/) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id    = %d\n", req_id);
 	LOGF("\t post_data = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(post_data));
@@ -1341,14 +1402,21 @@ static int KYTY_SYSV_ABI Http2SendRequestAsync(int req_id, const void* post_data
 	request->second.send_result  = HTTP2_ERROR_TIMEOUT;
 	request->second.async_result = request->second.send_result;
 	request->second.async_event  = 0;
-	Http2TriggerUserEvent(kqueue_option);
+	std::function<void()> done;
+	if (kqueue_option != nullptr) {
+		done = [option = *kqueue_option] { Http2TriggerUserEvent(&option); };
+	}
+	if (!Http2StartWeb(request->second, post_data, size, std::move(done))) {
+		Http2TriggerUserEvent(kqueue_option);
+	}
 
 	return 0;
 }
 
-static int KYTY_SYSV_ABI Http2WaitAsync(int req_id, Http2AsyncResult* result, uint32_t* /*timeout*/,
+static int KYTY_SYSV_ABI Http2WaitAsync(int req_id, Http2AsyncResult* result, uint32_t* timeout,
                                         void* /*option*/) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id = %d\n", req_id);
 	LOGF("\t result = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(result));
@@ -1357,9 +1425,13 @@ static int KYTY_SYSV_ABI Http2WaitAsync(int req_id, Http2AsyncResult* result, ui
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
-	auto request = g_http2_requests.find(req_id);
+	auto request = Http2Settle(http2_lock, req_id, timeout != nullptr ? static_cast<int64_t>(*timeout) : -1);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
+	}
+
+	if (request->second.call) {
+		return HTTP2_ERROR_TIMEOUT; // not there within the title's time
 	}
 
 	*result            = {};
@@ -1372,6 +1444,7 @@ static int KYTY_SYSV_ABI Http2WaitAsync(int req_id, Http2AsyncResult* result, ui
 
 static int KYTY_SYSV_ABI Http2GetStatusCode(int req_id, int* status_code) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id      = %d\n", req_id);
 	LOGF("\t status_code = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(status_code));
@@ -1382,7 +1455,7 @@ static int KYTY_SYSV_ABI Http2GetStatusCode(int req_id, int* status_code) {
 
 	*status_code = 0;
 
-	auto request = g_http2_requests.find(req_id);
+	auto request = Http2Settle(http2_lock, req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
@@ -1399,6 +1472,7 @@ static int KYTY_SYSV_ABI Http2GetStatusCode(int req_id, int* status_code) {
 static int KYTY_SYSV_ABI Http2GetResponseContentLength(int req_id, int* result,
                                                        uint64_t* content_length) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id         = %d\n", req_id);
 	LOGF("\t result         = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(result));
@@ -1411,7 +1485,7 @@ static int KYTY_SYSV_ABI Http2GetResponseContentLength(int req_id, int* result,
 	*result         = 0;
 	*content_length = 0;
 
-	auto request = g_http2_requests.find(req_id);
+	auto request = Http2Settle(http2_lock, req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
@@ -1429,6 +1503,7 @@ static int KYTY_SYSV_ABI Http2GetResponseContentLength(int req_id, int* result,
 static int KYTY_SYSV_ABI Http2GetAllResponseHeaders(int req_id, char** header,
                                                     size_t* header_size) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id      = %d\n", req_id);
 	LOGF("\t header      = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(header));
@@ -1441,7 +1516,7 @@ static int KYTY_SYSV_ABI Http2GetAllResponseHeaders(int req_id, char** header,
 	*header      = nullptr;
 	*header_size = 0;
 
-	auto request = g_http2_requests.find(req_id);
+	auto request = Http2Settle(http2_lock, req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
@@ -1458,6 +1533,7 @@ static int KYTY_SYSV_ABI Http2GetAllResponseHeaders(int req_id, char** header,
 
 static int KYTY_SYSV_ABI Http2ReadData(int req_id, void* data, size_t size) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id = %d\n", req_id);
 	LOGF("\t data   = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(data));
@@ -1467,7 +1543,7 @@ static int KYTY_SYSV_ABI Http2ReadData(int req_id, void* data, size_t size) {
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
-	auto request = g_http2_requests.find(req_id);
+	auto request = Http2Settle(http2_lock, req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
@@ -1494,6 +1570,7 @@ static int KYTY_SYSV_ABI Http2ReadDataAsync(int req_id, void* data, size_t size,
                                             const Http2TriggerUserEventArgs* kqueue_option,
                                             void* /*option*/) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id = %d\n", req_id);
 	LOGF("\t data   = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(data));
@@ -1503,7 +1580,7 @@ static int KYTY_SYSV_ABI Http2ReadDataAsync(int req_id, void* data, size_t size,
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
-	auto request = g_http2_requests.find(req_id);
+	auto request = Http2Settle(http2_lock, req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
@@ -1533,6 +1610,7 @@ static int KYTY_SYSV_ABI Http2ReadDataAsync(int req_id, void* data, size_t size,
 
 static int KYTY_SYSV_ABI Http2AbortRequest(int req_id) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id = %d\n", req_id);
 
@@ -1547,12 +1625,16 @@ static int KYTY_SYSV_ABI Http2AbortRequest(int req_id) {
 	if (request->second.send_result == HTTP2_ERROR_BEFORE_SEND) {
 		request->second.aborted = true;
 	}
+	if (request->second.call) {
+		request->second.call->Cancel();
+	}
 
 	return 0;
 }
 
 static int KYTY_SYSV_ABI Http2DeleteRequest(int req_id) {
 	PRINT_NAME();
+	std::unique_lock http2_lock(g_http2_mutex);
 
 	LOGF("\t req_id = %d\n", req_id);
 
@@ -1561,6 +1643,9 @@ static int KYTY_SYSV_ABI Http2DeleteRequest(int req_id) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+	if (request->second.call) {
+		request->second.call->Cancel();
+	}
 	g_http2_requests.erase(request);
 
 	return 0;
@@ -1781,16 +1866,13 @@ namespace LibNpSessionSignaling {
 
 LIB_VERSION("NpSessionSignaling", 1, "NpSessionSignaling", 1, 1);
 
-static int KYTY_SYSV_ABI NpSessionSignalingInitialize(void* param) {
-	PRINT_NAME();
-
-	LOGF("\t param = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(param));
-
-	return 0;
-}
-
 LIB_DEFINE(InitNet_1_NpSessionSignaling) {
-	LIB_FUNC("ysmw6J-P8Ak", NpSessionSignalingInitialize);
+	LIB_FUNC("ysmw6J-P8Ak", ::Libs::NpSessionSignaling::Initialize);
+	LIB_FUNC("CqJuNXo5yiM", ::Libs::NpSessionSignaling::Terminate);
+	LIB_FUNC("aBuX0PX-T7I", ::Libs::NpSessionSignaling::CreateContext2);
+	LIB_FUNC("Z9Q9LzQDXf0", ::Libs::NpSessionSignaling::DestroyContext);
+	LIB_FUNC("r8mVMwlafF8", ::Libs::NpSessionSignaling::RequestPrepare);
+	LIB_FUNC("OTilStjd9L8", ::Libs::NpSessionSignaling::GetLocalNetInfo);
 }
 
 } // namespace LibNpSessionSignaling
@@ -2471,6 +2553,18 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventDeleteHandle(int lib_ctx_id, int hand
 	return 0;
 }
 
+// A push context is a channel PSN opens for a signed-in user, and its name, a text, comes from there. No request reaches PSN here
+// (NpWebApi2SendRequest), so there is none to give out. Five titles' code goes on without one after an error; after a success they read the
+// name, which nobody had written.
+static int KYTY_SYSV_ABI NpWebApi2PushEventCreatePushContext(int user_context_id, char* push_context_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t push_context_id = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(push_context_id));
+
+	return push_context_id == nullptr ? NP_WEBAPI2_ERROR_INVALID_ARGUMENT : NP_WEBAPI2_ERROR_NOT_SIGNED_IN;
+}
+
 static int KYTY_SYSV_ABI NpWebApi2PushEventDeletePushContext(int         user_context_id,
                                                              const void* push_context_id) {
 	PRINT_NAME();
@@ -2566,6 +2660,7 @@ LIB_DEFINE(InitNet_1_NpWebApi2) {
 	LIB_FUNC("HwP3aM+c85c", LibNpWebApi2::NpWebApi2GetHttpResponseHeaderValueLength);
 	LIB_FUNC("hksbskNToEA", LibNpWebApi2::NpWebApi2GetHttpResponseHeaderValue);
 	LIB_FUNC("fIATVMo4Y1w", LibNpWebApi2::NpWebApi2PushEventDeleteHandle);
+	LIB_FUNC("NNVf18SlbT8", LibNpWebApi2::NpWebApi2PushEventCreatePushContext);
 	LIB_FUNC("QafxeZM3WK4", LibNpWebApi2::NpWebApi2PushEventDeletePushContext);
 	LIB_FUNC("MsaFhR+lPE4", LibNpWebApi2::NpWebApi2PushEventCreateFilter);
 	LIB_FUNC("fY3QqeNkF8k", LibNpWebApi2::NpWebApi2PushEventRegisterCallback);

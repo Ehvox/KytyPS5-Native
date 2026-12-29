@@ -1,4 +1,8 @@
 #include "libs/audio.h"
+#include "libs/audioCounts.h"
+#include "libs/audioHeadphones.h"
+#include "libs/audioHeights.h"
+#include "libs/audioTap.h"
 
 #include "common/liveFlags.h"
 
@@ -23,6 +27,13 @@
 #include <magic_enum.hpp>
 #include <mutex>
 #include <vector>
+
+#include <dirent.h>
+#include <sched.h>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <thread>
 
 namespace Libs::Audio {
 
@@ -89,6 +100,59 @@ static void ReleaseHolder() {
 	}
 }
 
+// KYTY_AUDIO_LINK_RT=<1-98> (off by default): SDL's threads between the title's mixer and the sound server (SDLAudioP*,
+// SDLAudio*, PulseMainloop) run SCHED_FIFO at that priority. Both ends are real-time already (the title's audio threads,
+// the server's data loops); these two ran at normal priority on the title's CPUs, where its real-time workers pass first:
+// under load the device was fed late and played 256-frame blocks of silence (PPSA38500 bench, 21/12). They use well
+// under 1 % of a core. Raised a second and five seconds after a stream opens (SDL names its threads as they start).
+static void RaiseAudioLink() {
+	static const int prio = [] {
+		const char* v = std::getenv("KYTY_AUDIO_LINK_RT");
+		return v != nullptr ? std::clamp(std::atoi(v), 0, 98) : 0;
+	}();
+	if (prio == 0) {
+		return;
+	}
+	std::thread([] {
+		for (const int wait_ms: {1000, 4000}) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+			DIR* dir = opendir("/proc/self/task");
+			if (dir == nullptr) {
+				return;
+			}
+			int raised = 0, refused = 0;
+			while (const dirent* e = readdir(dir)) {
+				const int tid = std::atoi(e->d_name);
+				if (tid <= 0) {
+					continue;
+				}
+				char  path[64];
+				char  name[32] = {};
+				std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+				if (FILE* f = std::fopen(path, "r"); f != nullptr) {
+					if (std::fgets(name, sizeof(name), f) == nullptr) {
+						name[0] = '\0';
+					}
+					std::fclose(f);
+				}
+				if (std::strncmp(name, "SDLAudio", 8) != 0 && std::strncmp(name, "PulseMainloop", 13) != 0) {
+					continue;
+				}
+				if (sched_getscheduler(tid) == SCHED_FIFO) {
+					continue;
+				}
+				sched_param sp {};
+				sp.sched_priority = prio;
+				(sched_setscheduler(tid, SCHED_FIFO, &sp) == 0 ? raised : refused)++;
+			}
+			closedir(dir);
+			if (raised + refused != 0) {
+				std::fprintf(stderr, "AudioOut: audio link threads real-time (KYTY_AUDIO_LINK_RT=%d): %d raised, %d refused\n", prio, raised, refused);
+			}
+		}
+	}).detach();
+}
+
 static void EnsureHolder(int freq) {
 	std::lock_guard lock(g_holder_mutex);
 	const int       host = g_device_channels.load(std::memory_order_relaxed);
@@ -141,8 +205,9 @@ int DetectedOutputChannels(bool refresh) {
 	int           frames = 0;
 	int           found  = 0;
 	if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &frames)) {
-		found = spec.channels;
+		found = std::min(spec.channels, 8); // SDL plays no more, whatever the device has
 	}
+	(void)HeightsHost(refresh);
 	SDL_QuitSubSystem(SDL_INIT_AUDIO);
 
 	if (found > 0) {
@@ -201,6 +266,7 @@ public:
 	bool     AudioOutValid(Id handle);
 	bool     AudioOutHasDevice(Id handle);
 	bool     AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume);
+	int      AudioOutSetMixLevelPadSpk(Id handle, int level);
 	uint32_t AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking = true);
 	bool     AudioOutGetStatus(Id handle, int* type, int* channels_num);
 
@@ -224,11 +290,13 @@ private:
 		bool        queue_primed    = false;
 		int         channels_num    = 0;
 		int         volume[12]      = {};
+		int         pad_mix_level   = -1; // sceAudioOutSetMixLevelPadSpk, of 32768; -1: the title has set none. Kept only
 		double      device_period_s = 1024.0 / 48000.0; // the frames the device takes at once
 		int         after_put       = 0; // queued bytes before the last put, plus what it put
 		uint64_t    taken_time      = 0; // when the device was last seen taking audio
 
 		SDL_AudioStream*                      stream  = nullptr;
+		std::unique_ptr<HeightsStream>        heights; // instead of stream: 12 channels
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
 	};
 
@@ -269,6 +337,10 @@ private:
 static Audio* g_audio = nullptr;
 
 namespace AudioInternal {
+
+bool HeightsAvailable() {
+	return HeightsHost();
+}
 
 int AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format) {
 	if (g_audio == nullptr) {
@@ -340,13 +412,15 @@ bool Audio::FormatIsFloat(Format format) {
 		case Format::FloatStereo:
 		case Format::Float8Ch:
 		case Format::Float8ChStd:
-		case Format::Float12Ch: return true;
+		case Format::Float12Ch:
+		case Format::Float12ChStd: return true;
 		default: return false;
 	}
 }
 
 bool Audio::FormatIsStd(Format format) {
-	return (format == Format::Signed16bit8ChStd || format == Format::Float8ChStd);
+	return (format == Format::Signed16bit8ChStd || format == Format::Float8ChStd ||
+	        format == Format::Float12ChStd);
 }
 
 uint32_t Audio::BytesPerSample(Format format) {
@@ -354,6 +428,9 @@ uint32_t Audio::BytesPerSample(Format format) {
 }
 
 uint32_t Audio::OutputChannels(const PortOut& port) {
+	if (port.heights != nullptr) {
+		return HeightsStream::CHANNELS;
+	}
 	// A stereo device takes the port as stereo, folded down here (see PrepareOutputBuffer). The device's channel count
 	// does not change while a stream is open.
 	if (port.channels_num > 2 && DetectedOutputChannels() == 2) {
@@ -379,6 +456,18 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 
 	EnsureHolder(static_cast<int>(port->freq));
 
+	if (port->channels_num == static_cast<int>(HeightsStream::CHANNELS)) {
+		port->heights = OpenHeightsStream(port->freq);
+		if (port->heights != nullptr) {
+			g_open_streams.fetch_add(1, std::memory_order_relaxed);
+			port->device_period_s = port->heights->PeriodSeconds();
+			RaiseAudioLink();
+			LOGF("AudioOut: opened 7.1.4 stream (%u Hz)\n", port->freq);
+			SDL_QuitSubSystem(SDL_INIT_AUDIO);
+			return true;
+		}
+	}
+
 	SDL_AudioSpec desired {};
 	desired.freq     = static_cast<int>(port->freq);
 	desired.format   = SdlFormat(port->format);
@@ -392,11 +481,13 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 		return false;
 	}
 	g_open_streams.fetch_add(1, std::memory_order_relaxed);
+	Tap::Opened(port->stream);
 	if (!SDL_ResumeAudioStreamDevice(port->stream)) {
 		LOGF("AudioOut: SDL_ResumeAudioStreamDevice failed: %s\n", SDL_GetError());
 		CloseSdlDevice(port);
 		return false;
 	}
+	RaiseAudioLink();
 
 	int           device_frames = 0;
 	SDL_AudioSpec device_spec {};
@@ -416,7 +507,12 @@ void Audio::CloseSdlDevice(PortOut* port) {
 	Controller::DualSenseHaptics::Close(port->haptics);
 	port->haptics = nullptr;
 
+	if (port->heights != nullptr) {
+		port->heights.reset();
+		g_open_streams.fetch_sub(1, std::memory_order_relaxed);
+	}
 	if (port->stream != nullptr) {
+		Tap::Closing(port->stream);
 		SDL_DestroyAudioStream(port->stream);
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		g_open_streams.fetch_sub(1, std::memory_order_relaxed);
@@ -492,11 +588,11 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 
 		for (uint32_t frame = 0; frame < frames; frame++) {
 			for (uint32_t ch = 0; ch < output_channels; ch++) {
-				const auto src_ch = reorder ? SDL_8CH_MAP[ch] : ch;
+				const auto src_ch = reorder && ch < 8 ? SDL_8CH_MAP[ch] : ch;
 				dst[frame * output_channels + ch] =
 				    static_cast<float>(src[frame * channels + src_ch] * scales[src_ch]);
 			}
-			if (channels == 12) {
+			if (channels == 12 && output_channels == 8) {
 				// Add the four top channels to their front/back channels, turning 12 into 8.
 				// SDL handles the rest if the output device has fewer channels.
 				static constexpr uint32_t HEIGHT_DST[4] = {0, 1, 4, 5};
@@ -527,9 +623,25 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
                           const float* gains) {
 	EXIT_IF(port == nullptr);
 
-	if (port->stream == nullptr || data == nullptr) {
+	if ((port->stream == nullptr && port->heights == nullptr) || data == nullptr) {
 		return false;
 	}
+	const auto stream_queued = [port] {
+		return port->heights != nullptr ? port->heights->Queued()
+		                                : SDL_GetAudioStreamQueued(port->stream);
+	};
+	const auto stream_clear = [port] {
+		if (port->heights != nullptr) {
+			port->heights->Clear();
+		} else {
+			SDL_ClearAudioStream(port->stream);
+		}
+	};
+	const auto stream_put = [port](const void* bytes, int size) {
+		return port->heights != nullptr
+		           ? port->heights->Put(bytes, static_cast<uint32_t>(size))
+		           : SDL_PutAudioStreamData(port->stream, bytes, size);
+	};
 
 	std::vector<uint8_t> prepared_buffer;
 	const void*          prepared_data = PrepareOutputBuffer(*port, data, &prepared_buffer, gain, gains);
@@ -560,7 +672,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		const auto margin =
 		    static_cast<int>(static_cast<double>(prepared_size) * port->freq / port->samples_num *
 		                     (2 * port->device_period_s + 0.03));
-		queued = SDL_GetAudioStreamQueued(port->stream);
+		queued = stream_queued();
 		if (port->taken_time == 0 || queued < port->after_put) {
 			port->taken_time = now;
 		}
@@ -576,16 +688,16 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		const bool dry =
 		    blocking && port->queue_primed && !late && queued < static_cast<int>(prepared_size);
 		if (((port->queue_primed || !blocking) && (stalled || backlog)) || dry) {
-			SDL_ClearAudioStream(port->stream);
+			stream_clear();
 			queued = 0;
 			if (blocking) {
 				const std::vector<uint8_t> silence(min_queued_size - prepared_size, 0);
-				if (SDL_PutAudioStreamData(port->stream, silence.data(),
-				                           static_cast<int>(silence.size()))) {
+				if (stream_put(silence.data(), static_cast<int>(silence.size()))) {
 					queued = static_cast<int>(silence.size());
 				}
 			}
 			port->taken_time = now;
+			Counts::Add(Counts::g_restarts);
 			if (!stalled && !g_device_restart_logged.exchange(true)) {
 				Log::WriteToConsoleAndLog(
 				    fmt::sprintf("AudioOut: the output device %s the game's %u Hz audio; its queue "
@@ -596,13 +708,15 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		if (blocking && queued < static_cast<int>(prepared_size)) {
 			if (port->queue_primed) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
+				Counts::Add(Counts::g_underruns);
 			}
 			port->queue_primed = false;
 		}
 	}
 
-	if (!SDL_PutAudioStreamData(port->stream, prepared_data, static_cast<int>(prepared_size))) {
-		LOGF("AudioOut: SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
+	if (!stream_put(prepared_data, static_cast<int>(prepared_size))) {
+		LOGF("AudioOut: queueing audio failed: %s\n",
+		     port->heights != nullptr ? "the sound server is gone" : SDL_GetError());
 		port->queue_primed = false;
 		port->after_put    = queued;
 		return false;
@@ -614,7 +728,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	// What the device takes while the block goes in counts too: the queue it would hold without it.
 	port->after_put = queued + static_cast<int>(prepared_size);
 	if (blocking && !port->queue_primed &&
-	    SDL_GetAudioStreamQueued(port->stream) >= static_cast<int>(min_queued_size)) {
+	    stream_queued() >= static_cast<int>(min_queued_size)) {
 		port->queue_primed = true;
 	}
 
@@ -648,7 +762,8 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 				case Format::Float8Ch:
 				case Format::Signed16bit8ChStd:
 				case Format::Float8ChStd: port.channels_num = 8; break;
-				case Format::Float12Ch: port.channels_num = 12; break;
+				case Format::Float12Ch:
+				case Format::Float12ChStd: port.channels_num = 12; break;
 				default: EXIT("unknown format");
 			}
 
@@ -705,7 +820,9 @@ bool Audio::AudioOutHasDevice(Id handle) {
 	Common::LockGuard lock(m_mutex);
 
 	return (handle.GetId() >= 0 && handle.GetId() < OUT_PORTS_MAX &&
-	        m_out_ports[handle.GetId()].used && m_out_ports[handle.GetId()].stream != nullptr);
+	        m_out_ports[handle.GetId()].used &&
+	        (m_out_ports[handle.GetId()].stream != nullptr ||
+	         m_out_ports[handle.GetId()].heights != nullptr));
 }
 
 bool Audio::AudioOutGetStatus(Id handle, int* type, int* channels_num) {
@@ -721,6 +838,28 @@ bool Audio::AudioOutGetStatus(Id handle, int* type, int* channels_num) {
 	}
 
 	return false;
+}
+
+// How much of a controller speaker port's sound the main output gets as well, while a controller plays it. Kyty plays no such copy: a controller that plays the
+// sound has it alone. So the level is taken and kept, and changes nothing that is heard yet. It must not be put on the sound that AudioOutOutputs plays on the main
+// output when no controller can: that is all the player hears of it, and a title that wants it on the controller only (level 0) would lose it.
+int Audio::AudioOutSetMixLevelPadSpk(Id handle, int level) {
+	Common::LockGuard lock(m_mutex);
+	if (!AudioOutValid(handle)) {
+		return AUDIO_OUT_ERROR_INVALID_PORT;
+	}
+	auto& port = m_out_ports[handle.GetId()];
+	if (port.type != AUDIO_OUT_PORT_TYPE_PADSPK) {
+		return AUDIO_OUT_ERROR_INVALID_PORT_TYPE;
+	}
+	if (port.pad_mix_level < 0) { // (the first of a port only: a title can fade it, on its sound thread)
+		char key[48], line[160];
+		std::snprintf(key, sizeof(key), "padmix:%d", handle.GetId());
+		std::snprintf(line, sizeof(line), "[audio-api] port %d: controller speaker's level on the main output, first set to %d of 32768 (kept, not applied)", handle.GetId(), level);
+		Common::Live::StatOnce(key, line);
+	}
+	port.pad_mix_level = std::clamp(level, 0, 32768); // (32768 is whole; what a console does with more or less than there is, is not known)
+	return OK;
 }
 
 bool Audio::AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume) {
@@ -781,7 +920,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 		}
 		if (controller_queued_us == 0) {
 			// No DualSense took it (e.g. it was unplugged); a pad speaker port plays on the main
-			// output instead, and a vibration port has none.
+			// output instead, whole whatever its AudioOutSetMixLevelPadSpk, and a vibration port has none.
 			if (QueueSdlAudio(&port, params[i].data, blocking, gain, params[i].gains)) {
 				any_device = true;
 				paced[i]   = port.queue_primed;
@@ -806,6 +945,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 	// Submit the whole batch before pacing it. Audible devices own its cadence while
 	// priming; silent/vibration-only batches use the same sample clock as SDL output.
 	const auto now = LibKernel::KernelGetProcessTime();
+	(void)Counts::Report(now);
 	for (uint32_t i = 0; i < num; i++) {
 		auto& port = m_out_ports[params[i].handle.GetId()];
 		if (blocking && (paced[i] || !any_device)) {
@@ -1136,7 +1276,9 @@ int KYTY_SYSV_ABI AudioOutGetPortState(int handle, AudioOutPortState* state) {
 		case AUDIO_OUT_PORT_TYPE_MAIN:
 		case AUDIO_OUT_PORT_TYPE_BGM:
 		case AUDIO_OUT_PORT_TYPE_AUDIO3D:
-			state->output  = 1;
+			// The headphones switch (libs/audioHeadphones.h), as in AudioOut2PortGetState.
+			state->output          = Libs::Audio::Headphones::Told() ? 0x40 : 1;
+			state->reroute_counter = Libs::Audio::Headphones::Changes();
 			// The speakers the host really has, so a game on a 5.1/7.1 device mixes for them.
 			state->channel = std::min(channels_num, ReportedOutputChannels());
 			break;
@@ -1201,6 +1343,18 @@ int KYTY_SYSV_ABI AudioOutSetVolume(int handle, uint32_t flag, int* vol) {
 	}
 
 	return OK;
+}
+
+int KYTY_SYSV_ABI AudioOutSetMixLevelPadSpk(int handle, int level) {
+	PRINT_NAME();
+
+	LOGF("\t handle = %d\n"
+	     "\t level  = %d\n",
+	     handle, level);
+
+	EXIT_IF(g_audio == nullptr);
+
+	return g_audio->AudioOutSetMixLevelPadSpk(Audio::Id(handle), level);
 }
 
 int KYTY_SYSV_ABI AudioOutOutputs(AudioOutOutputParam* param, uint32_t num) {
@@ -1352,6 +1506,22 @@ int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_t
 	     "\t mem_size = %" PRIu32 "\n"
 	     "\t app_type = %" PRId32 "\n",
 	     reinterpret_cast<uint64_t>(mem_block), mem_size, app_type);
+
+	return OK;
+}
+
+// The next packet of voice to send to another player. There is no other player and no microphone, so there never is one: size 0, which two
+// titles' code takes for "nothing now". Before the call the size holds the buffer's room; left there, it was a packet full of garbage.
+int KYTY_SYSV_ABI VoiceQoSReadPacket(int32_t connection, void* data, uint32_t* size) {
+	PRINT_NAME();
+
+	LOGF("\t connection = %" PRId32 "\n"
+	     "\t data       = %016" PRIx64 "\n",
+	     connection, reinterpret_cast<uint64_t>(data));
+
+	if (size != nullptr) {
+		*size = 0;
+	}
 
 	return OK;
 }

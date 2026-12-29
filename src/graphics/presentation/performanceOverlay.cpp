@@ -4,11 +4,13 @@
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/frameRate.h"
 #include "graphics/presentation/gameMenu.h"
 #include "graphics/presentation/vrr.h"
-#include "graphics/presentation/window/frameGen.h"
+#include "graphics/presentation/window/frameGenSetting.h"
 #include "imgui.h"
 #include "kernel/memory.h"
+#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <mutex>
 #include <optional>
@@ -26,11 +29,9 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 namespace Libs::Graphics {
 
@@ -38,7 +39,6 @@ namespace {
 
 using Clock   = std::chrono::steady_clock;
 using Counter = Common::DebugCounters::Counter;
-using Peak    = Common::DebugCounters::Peak;
 
 constexpr auto   REFRESH_INTERVAL  = std::chrono::seconds(1);
 constexpr size_t FRAME_HISTORY     = 120;
@@ -85,17 +85,15 @@ struct FrameWindow {
 	uint32_t                         guest_width  = 0;
 	uint32_t                         guest_height = 0;
 	Clock::time_point                last_flip    = {};
-	Clock::time_point                window_start = {};
+	FrameRate                        flip_rate;
+	FrameRate                        present_rate; // of every image presented to the display, generated frames included
 	CounterTotals                    flip_totals {};
-	uint64_t                         presents_base = 0; // g_presents when window_start was taken
 	float                            average_ms = 0.0f;
 	std::array<Hitch, HITCH_HISTORY> hitches {};
 	size_t                           next_hitch = 0;
 
 	void Record(Clock::time_point now, const CounterTotals& totals) {
-		if (window_start == Clock::time_point {}) {
-			window_start = now;
-		}
+		flip_rate.Count(now);
 		if (last_flip != Clock::time_point {}) {
 			const float ms     = std::chrono::duration<float, std::milli>(now - last_flip).count();
 			intervals_ms[next] = ms;
@@ -127,9 +125,6 @@ struct FrameWindow {
 };
 
 // Shown values, recomputed once per refresh interval.
-// Every image presented to the display, generated frames included (PerformanceOverlayRecordPresent).
-std::atomic<uint64_t> g_presents {0};
-
 struct Snapshot {
 	double                              fps          = 0.0;
 	double                              output_fps   = 0.0; // images presented a second (frame generation: more than fps)
@@ -146,8 +141,6 @@ struct Snapshot {
 	size_t                              recent_hitches = 0;
 	Hitch                               last_hitch;
 	std::string                         hitch_activity;
-	uint64_t                            shader_compile_peak_ns  = 0;
-	uint64_t                            pipeline_create_peak_ns = 0;
 	Common::HostStats                   host;
 	std::optional<uint64_t>             device_memory;
 	uint64_t                            device_budget = 0;
@@ -175,9 +168,18 @@ uint64_t                    g_host_generation = 0;
 std::condition_variable_any g_sampler_wait;
 std::jthread                g_sampler;
 
+// The sampler reads the GPU's busy counters (the GRBM status register) only while a view that shows them is up.
+bool GpuLoadWanted() {
+	return g_view.load(std::memory_order_acquire) >= 1 || g_details.load(std::memory_order_acquire);
+}
+
 void SetView(int view) {
-	g_view.store(view, std::memory_order_release);
-	g_details.store(false, std::memory_order_release);
+	{
+		std::scoped_lock lock(g_host_mutex);
+		g_view.store(view, std::memory_order_release);
+		g_details.store(false, std::memory_order_release);
+	}
+	g_sampler_wait.notify_all();
 }
 
 void SetOverlayEnabled(bool enabled) {
@@ -206,17 +208,25 @@ void SamplerThread(const std::stop_token& stop) {
 	uint64_t                                sampled_generation = 0;
 	std::unique_lock                        lock(g_host_mutex);
 	while (!stop.stop_requested()) {
-		g_sampler_wait.wait(lock, stop, [] { return Common::DebugCounters::Enabled(); });
+		if (!Common::DebugCounters::Enabled()) {
+			if (sampler) {
+				lock.unlock();
+				sampler->SetGpuLoadWanted(false);
+				lock.lock();
+			}
+			g_sampler_wait.wait(lock, stop, [] { return Common::DebugCounters::Enabled(); });
+		}
 		if (stop.stop_requested()) {
 			break;
 		}
-		const auto generation = g_generation.load(std::memory_order_acquire);
+		const auto generation      = g_generation.load(std::memory_order_acquire);
+		const bool gpu_load_wanted = GpuLoadWanted();
 		lock.unlock();
 		if (!sampler || generation != sampled_generation) {
 			sampler.emplace();
 			sampled_generation = generation;
 		}
-		sampler->SetGpuLoadWanted(g_view.load(std::memory_order_acquire) >= 1 || g_details.load(std::memory_order_acquire));
+		sampler->SetGpuLoadWanted(gpu_load_wanted);
 		auto stats = sampler->Sample();
 		lock.lock();
 		g_host_stats      = std::move(stats);
@@ -224,10 +234,16 @@ void SamplerThread(const std::stop_token& stop) {
 		if (Common::DebugCounters::Enabled() && GuestStalled(Clock::now())) {
 			g_revision.fetch_add(1, std::memory_order_acq_rel);
 		}
-		g_sampler_wait.wait_for(lock, stop, REFRESH_INTERVAL, [generation] {
+		g_sampler_wait.wait_for(lock, stop, REFRESH_INTERVAL, [generation, gpu_load_wanted] {
 			return !Common::DebugCounters::Enabled() ||
-			       generation != g_generation.load(std::memory_order_acquire);
+			       generation != g_generation.load(std::memory_order_acquire) ||
+			       gpu_load_wanted != GpuLoadWanted();
 		});
+	}
+	if (sampler) {
+		lock.unlock();
+		sampler->SetGpuLoadWanted(false);
+		lock.lock();
 	}
 }
 
@@ -354,28 +370,6 @@ ImU32 PressureColor(Common::MemoryPressure pressure) {
 	return NEUTRAL;
 }
 
-const char* ThermalName(Common::ThermalPressure thermal) {
-	switch (thermal) {
-		case Common::ThermalPressure::Nominal: return "Nominal";
-		case Common::ThermalPressure::Moderate: return "Moderate";
-		case Common::ThermalPressure::Heavy: return "Heavy (throttling)";
-		case Common::ThermalPressure::Critical: return "Critical (throttling)";
-		case Common::ThermalPressure::Unknown: break;
-	}
-	return "n/a";
-}
-
-ImU32 ThermalColor(Common::ThermalPressure thermal) {
-	switch (thermal) {
-		case Common::ThermalPressure::Nominal: return GOOD;
-		case Common::ThermalPressure::Moderate: return MEDIUM;
-		case Common::ThermalPressure::Heavy:
-		case Common::ThermalPressure::Critical: return BAD;
-		case Common::ThermalPressure::Unknown: break;
-	}
-	return NEUTRAL;
-}
-
 const char* PresentModeName(Config::PresentMode mode) {
 	switch (mode) {
 		case Config::PresentMode::Fifo: return "FIFO";
@@ -393,40 +387,11 @@ uint64_t Total(const Snapshot& shown, Counter counter) {
 	return shown.totals[static_cast<size_t>(counter)];
 }
 
-void TransferRow(const Snapshot& shown, const char* label, Counter upload, Counter download) {
-	Row(label,
-	    Throughput(Rate(shown, upload)) + " up / " + Throughput(Rate(shown, download)) + " down");
-}
-
 void GpuActivityRows(const Snapshot& shown) {
-	const auto draws = Rate(shown, Counter::Draws);
-	Row("Draw calls", Fmt("%.0f/frame  %.0f/s", draws / std::max(shown.fps, 1.0), draws));
 	// Includes present pacing waits, so a high value alone is not a stall.
 	Row("CPU waiting on GPU",
 	    Fmt("%.0f ms/s  (%.0f waits/s)", Rate(shown, Counter::GpuWaitNs) / 1e6,
 	        Rate(shown, Counter::GpuWaits)));
-	Row("DCC/CMASK readbacks",
-	    Fmt("%.0f ms/s  (%.0f/s)", Rate(shown, Counter::ColorMetadataReadbackNs) / 1e6,
-	        Rate(shown, Counter::ColorMetadataReadbacks)));
-	Row("DCC/CMASK GPU checks", Fmt("%.0f/s", Rate(shown, Counter::ColorMetadataChecks)));
-}
-
-void CompilationRows(const Snapshot& shown) {
-	const auto row = [&](const char* label, Counter count_counter, Counter duration_counter,
-	                     uint64_t peak_ns) {
-		const auto count = Total(shown, count_counter);
-		Row(label,
-		    Fmt("%llu  (avg %.1f ms, peak %.1f ms)", static_cast<unsigned long long>(count),
-		        count != 0 ? static_cast<double>(Total(shown, duration_counter)) / 1e6 /
-		                         static_cast<double>(count)
-		                   : 0.0,
-		        static_cast<double>(peak_ns) / 1e6),
-		    Rate(shown, count_counter) > 0.0 ? MEDIUM : GOOD);
-	};
-	row("Shader recompiler", Counter::ShadersCompiled, Counter::ShaderCompileNs,
-	    shown.shader_compile_peak_ns);
-	row("Pipeline compile", Counter::PipelinesCreated, Counter::PipelineCreateNs,
-	    shown.pipeline_create_peak_ns);
 }
 
 void FrameTimingRows(const Snapshot& shown) {
@@ -438,8 +403,7 @@ void FrameTimingRows(const Snapshot& shown) {
 		               ? Fmt("%.1f / %.1f", first / shown.frame_count, second / shown.frame_count)
 					   : std::string("n/a"));
 	};
-	row("Guest GPU / compile", ms(Counter::GpuThreadBusyNs),
-	    ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs));
+	Row("Guest GPU thread", shown.frame_count > 0 ? Fmt("%.1f", ms(Counter::GpuThreadBusyNs) / shown.frame_count) : std::string("n/a"));
 	row("GPU wait / present", ms(Counter::GpuWaitNs), ms(Counter::PresentNs));
 	row("Acquire / overlay", ms(Counter::PresentAcquireNs), ms(Counter::OverlayNs));
 }
@@ -454,9 +418,7 @@ std::string HitchActivity(const Hitch& hitch) {
 		double      ms;
 	};
 	std::array activity {
-	    Activity {"compile", ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs)},
 	    Activity {"GPU wait", ms(Counter::GpuWaitNs)},
-	    Activity {"readback", ms(Counter::ColorMetadataReadbackNs)},
 	    Activity {"acquire", ms(Counter::PresentAcquireNs)},
 	    Activity {"overlay", ms(Counter::OverlayNs)},
 	    Activity {"other present",
@@ -474,12 +436,8 @@ std::string HitchActivity(const Hitch& hitch) {
 	for (const auto& item: std::span(activity).first<2>()) {
 		add(item.ms >= std::max(1.0, hitch.ms * 0.1), Fmt("%s %.0f ms", item.name, item.ms));
 	}
-	const double uploads =
-	    (delta(Counter::TextureUploadBytes) + delta(Counter::BufferUploadBytes)) /
-	    (1024.0 * 1024.0);
 	const double reads = delta(Counter::GuestFileReadBytes) / (1024.0 * 1024.0);
 	add(delta(Counter::SwapchainRecreations) > 0, "swapchain rebuild");
-	add(uploads >= 8.0, Fmt("uploads %.0f MB", uploads));
 	add(reads >= 1.0, Fmt("file reads %.0f MB", reads));
 	if (text.empty()) {
 		add(ms(Counter::GpuThreadBusyNs) >= std::max(1.0, hitch.ms * 0.1),
@@ -503,8 +461,6 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	if (seconds <= 0.0) {
 		shown.frame_count = 0;
 	}
-	shown.shader_compile_peak_ns  = Common::DebugCounters::Get(Peak::ShaderCompileNs);
-	shown.pipeline_create_peak_ns = Common::DebugCounters::Get(Peak::PipelineCreateNs);
 	shown.sample_time             = now;
 	{
 		std::scoped_lock lock(g_host_mutex);
@@ -589,7 +545,6 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 			Row("Page faults", Fmt("%.0f/s  (%.0f from disk)", *host.page_faults_per_s,
 			                       host.page_ins_per_s.value_or(0.0)));
 		}
-		Row("Thermal", ThermalName(host.thermal_pressure), ThermalColor(host.thermal_pressure));
 		const auto emulated = Rate(shown, Counter::EmulatedInstructions);
 		Row("Emulated instrs", Fmt("%.0f/s", emulated), LevelColor(emulated, 1000, 100000));
 		const auto unresolved = Rate(shown, Counter::UnresolvedImportCalls);
@@ -601,42 +556,14 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 	}
 }
 
-std::string GpuName(const Common::HostStats& host, const GraphicContext& graphics) {
-	if (host.gpu_model.empty()) {
-		return graphics.GetPhysicalDeviceProperties().deviceName.data();
-	}
-	return host.gpu_cores ? Fmt("%s (%u cores)", host.gpu_model.c_str(), *host.gpu_cores)
-	                      : host.gpu_model;
-}
-
 void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 	const auto& host = shown.host;
 	if (BeginSection("GPU")) {
-		Row("Device", GpuName(host, graphics));
+		Row("Device", std::string(graphics.GetPhysicalDeviceProperties().deviceName.data()));
 		Row("Utilization", Percent(host.gpu_percent),
 		    host.gpu_percent ? std::optional(LevelColor(*host.gpu_percent, 80, 95)) : std::nullopt);
-		if (host.gpu_renderer_percent || host.gpu_tiler_percent) {
-			Row("Renderer / tiler",
-			    Percent(host.gpu_renderer_percent) + " / " + Percent(host.gpu_tiler_percent));
-		}
-		if (host.gpu_memory_in_use) {
-			Row("Driver memory", Bytes(*host.gpu_memory_in_use) + " in use / " +
-			                         Bytes(host.gpu_memory_allocated) + " allocated");
-		}
-		if (host.gpu_recoveries) {
-			Row("GPU resets", Fmt("%llu", static_cast<unsigned long long>(*host.gpu_recoveries)),
-			    *host.gpu_recoveries > 0 ? BAD : GOOD);
-		}
-		const double fps = std::max(shown.fps, 1.0);
 		GpuActivityRows(shown);
-		Row("Instances", Fmt("%.0f/frame", Rate(shown, Counter::DrawInstances) / fps));
-		Row("Indirect draws", Fmt("%.0f/s", Rate(shown, Counter::IndirectDraws)));
-		Row("Dispatches", Fmt("%.0f/frame  %.0f/s", Rate(shown, Counter::Dispatches) / fps,
-		                      Rate(shown, Counter::Dispatches)));
 		Row("Queue submits", Fmt("%.0f/s", Rate(shown, Counter::QueueSubmits)));
-		const auto faults = Rate(shown, Counter::GpuFaults);
-		Row("Write-tracking faults", Fmt("%.0f/s", faults), LevelColor(faults, 20000, 100000));
-		CompilationRows(shown);
 		ImGui::EndTable();
 	}
 	if (BeginSection("Frame activity (ms/frame)")) {
@@ -659,12 +586,7 @@ void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 			    Bytes(usage.usage) + " / " + Bytes(usage.budget) +
 			        Fmt("  %u allocs", usage.allocations));
 		}
-		TransferRow(shown, "Texture transfers", Counter::TextureUploadBytes,
-		            Counter::TextureDownloadBytes);
-		Row("Texture evictions", Fmt("%.0f/s", Rate(shown, Counter::TextureEvictions)));
-		TransferRow(shown, "Buffer transfers", Counter::BufferUploadBytes,
-		            Counter::BufferDownloadBytes);
-		Row("Buffer evictions", Fmt("%.0f/s", Rate(shown, Counter::BufferEvictions)));
+		Row("Display buffers read", Throughput(Rate(shown, Counter::DisplayReadBytes)));
 		ImGui::EndTable();
 	}
 }
@@ -685,8 +607,13 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 		Row("Flexible", Bytes(guest.flexible_used) + " / " + Bytes(guest.flexible_total));
 		Row("Extended", Bytes(guest.automatic_allocated));
 		// Past its total a side sees no page-table entries available.
-		const auto percent = std::max(guest.cpu_page_entries * 100 / guest.cpu_page_entries_total,
-		                              guest.gpu_page_entries * 100 / guest.gpu_page_entries_total);
+		const uint64_t cpu_pct = guest.cpu_page_entries_total != 0
+		                             ? guest.cpu_page_entries * 100 / guest.cpu_page_entries_total
+		                             : 0;
+		const uint64_t gpu_pct = guest.gpu_page_entries_total != 0
+		                             ? guest.gpu_page_entries * 100 / guest.gpu_page_entries_total
+		                             : 0;
+		const auto     percent = std::max(cpu_pct, gpu_pct);
 		Row("Page table (2 MB)",
 		    Fmt("CPU %llu / %llu  GPU %llu / %llu",
 		        static_cast<unsigned long long>(guest.cpu_page_entries),
@@ -710,12 +637,6 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 	if (BeginSection("System memory")) {
 		if (host.system_memory_used && host.system_memory_total) {
 			Row("Used", Bytes(*host.system_memory_used) + " / " + Bytes(*host.system_memory_total));
-		}
-		if (host.system_wired) {
-			Row("Wired", Bytes(*host.system_wired));
-		}
-		if (host.system_compressed) {
-			Row("Compressed", Bytes(*host.system_compressed));
 		}
 		Row("Cached files", Bytes(host.system_cached));
 		Row("Free", Bytes(host.system_free));
@@ -799,7 +720,7 @@ void FpsText(const Snapshot& shown) {
 		ImGui::TextColored(Color(FrameTimeColor(shown.frame_ms)), "%.1f FPS", shown.fps);
 		ImGui::SameLine();
 		ImGui::TextColored(Color(NEUTRAL), "%.1f ms", shown.frame_ms);
-		if (FrameGen::Enabled() && shown.output_fps > 0.0) {
+		if (FrameGen::Runs() && shown.output_fps > 0.0) {
 			ImGui::SameLine();
 			ImGui::TextColored(Color(NEUTRAL), " %.1f shown (FG)", shown.output_fps);
 		}
@@ -908,8 +829,10 @@ void DrawFull(const Snapshot& shown, float scale) {
 // the emulator (tools/kyty-screen on the BC-250's USB status panel). One 4 KiB file, replaced by each run and removed
 // at exit; a flip costs one clock read and two stores. Layout v1, little-endian: char magic[8] "KYTYSTAT", u32 version
 // (1), u32 pid, u64 count (stored after its slot, release), u64 last flip in CLOCK_MONOTONIC ns, u32 ring (256), u32 0,
-// float interval_ms[256]; interval_ms[(count - 1) % 256] is the newest interval. A reader checks pid against the
-// running emulator (a crashed run leaves a stale file behind).
+// float interval_ms[256]; interval_ms[(count - 1) % 256] is the newest interval; then (offset 1064) char title_id[16]
+// and char title_name[128], NUL-terminated UTF-8 from the game's param.json (TITLE_ID, TITLE), written once when the
+// file is made. The version stays 1: these bytes were zero before, so a reader takes an empty name as "not given".
+// A reader checks pid against the running emulator (a crashed run leaves a stale file behind).
 struct StatusShm {
 	char     magic[8];
 	uint32_t version;
@@ -919,13 +842,15 @@ struct StatusShm {
 	uint32_t ring;
 	uint32_t pad;
 	float    interval_ms[256];
+	char     title_id[16];
+	char     title_name[128];
 };
 static_assert(sizeof(StatusShm) <= 4096);
+static_assert(offsetof(StatusShm, title_id) == 1064);
 
 constexpr const char* kStatusShmPath = "/dev/shm/kyty-status";
 
 StatusShm* StatusShmOpen() {
-#if defined(__linux__)
 	static StatusShm* const shm = []() -> StatusShm* {
 		const char* v = std::getenv("KYTY_STATUS_SHM");
 		if (v == nullptr || v[0] != '1') {
@@ -947,15 +872,28 @@ StatusShm* StatusShmOpen() {
 		s->version = 1;
 		s->pid     = static_cast<uint32_t>(::getpid());
 		s->ring    = 256;
+		// The game's param.json is loaded before its first flip; a missing value leaves the field empty, a long name is
+		// cut at a UTF-8 character boundary.
+		auto put = [](const char* key, char* out, size_t size) {
+			std::string v;
+			size_t      n = 0;
+			if (Loader::SystemContentParamSfoGetString(key, &v)) {
+				n = std::min(v.size(), size - 1);
+				while (n > 0 && n < v.size() && (static_cast<unsigned char>(v[n]) & 0xc0u) == 0x80u) {
+					n--;
+				}
+				std::memcpy(out, v.data(), n);
+			}
+			out[n] = 0;
+		};
+		put("TITLE_ID", s->title_id, sizeof(s->title_id));
+		put("TITLE", s->title_name, sizeof(s->title_name));
 		std::memcpy(s->magic, "KYTYSTAT", 8);
 		std::atexit([] { ::unlink(kStatusShmPath); });
 		std::fprintf(stderr, "status shm: flip intervals in %s\n", kStatusShmPath);
 		return s;
 	}();
 	return shm;
-#else
-	return nullptr;
-#endif
 }
 
 void StatusShmFlip() {
@@ -967,18 +905,23 @@ void StatusShmFlip() {
 	std::scoped_lock            lock(m);
 	const auto                  now = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-	const uint64_t count = s->count;
-	if (s->last_ns != 0 && now > s->last_ns) {
-		s->interval_ms[count % 256] = static_cast<float>(static_cast<double>(now - s->last_ns) / 1e6);
+	const uint64_t count   = s->count;
+	const uint64_t prev_ns = s->last_ns;
+	s->last_ns             = now;
+	if (prev_ns != 0 && now > prev_ns) {
+		s->interval_ms[count % 256] = static_cast<float>(static_cast<double>(now - prev_ns) / 1e6);
 		__atomic_store_n(&s->count, count + 1, __ATOMIC_RELEASE);
 	}
-	s->last_ns = now;
 }
 
 } // namespace
 
 void PerformanceOverlayRecordPresent() noexcept {
-	g_presents.fetch_add(1, std::memory_order_relaxed);
+	if (!Common::DebugCounters::Enabled()) {
+		return;
+	}
+	std::scoped_lock lock(g_frame_mutex);
+	g_frames.present_rate.Count(Clock::now());
 }
 
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept {
@@ -1003,7 +946,11 @@ void TogglePerformanceOverlay() noexcept {
 
 void TogglePerformanceOverlayDetails() noexcept {
 	if (Common::DebugCounters::Enabled()) {
-		g_details.store(!g_details.load(std::memory_order_acquire), std::memory_order_release);
+		{
+			std::scoped_lock lock(g_host_mutex);
+			g_details.store(!g_details.load(std::memory_order_acquire), std::memory_order_release);
+		}
+		g_sampler_wait.notify_all();
 	} else {
 		SetView(2);
 		g_details.store(true, std::memory_order_release);
@@ -1061,15 +1008,9 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 				    frames.intervals_ms[(frames.next + FRAME_HISTORY - frames.count + i) %
 				                        FRAME_HISTORY];
 			}
-			if (frames.window_start == Clock::time_point {}) {
-				frames.window_start  = now;
-				frames.presents_base = g_presents.load(std::memory_order_relaxed);
-			}
-			const double   seconds  = std::chrono::duration<double>(now - frames.window_start).count();
-			const uint64_t presents = g_presents.load(std::memory_order_relaxed);
-			shown.fps               = seconds > 0.0 ? frames.flips / seconds : 0.0;
-			shown.output_fps        = seconds > 0.0 ? static_cast<double>(presents - frames.presents_base) / seconds : 0.0;
-			shown.frame_ms       = frames.flips > 0 ? seconds * 1000.0 / frames.flips : 0.0;
+			shown.fps            = frames.flip_rate.Take(now);
+			shown.output_fps     = frames.present_rate.Take(now);
+			shown.frame_ms       = shown.fps > 0.0 ? 1000.0 / shown.fps : 0.0;
 			shown.max_frame_ms   = frames.max_ms;
 			shown.frame_count    = frames.flips;
 			shown.recent_hitches = frames.RecentHitches(now);
@@ -1081,8 +1022,6 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 			shown.guest_height  = frames.guest_height;
 			frames.flips         = 0;
 			frames.max_ms        = 0.0f;
-			frames.window_start  = now;
-			frames.presents_base = presents;
 		}
 		shown.hitch_activity = HitchActivity(shown.last_hitch);
 		shown_details = details;
@@ -1129,11 +1068,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 				DrawMemoryAndIo(shown);
 				ImGui::EndTable();
 			}
-#if defined(__APPLE__)
-			ImGui::TextDisabled("Cmd+Shift+P back   Cmd+P hide");
-#else
 			ImGui::TextDisabled("Shift+F2 back   F2 hide");
-#endif
 		} else if (view == 0) {
 			FpsText(shown);
 		} else if (view == 1) {

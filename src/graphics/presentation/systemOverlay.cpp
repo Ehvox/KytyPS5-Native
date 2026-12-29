@@ -1,5 +1,6 @@
 #include "graphics/presentation/systemOverlay.h"
 
+#include "common/appOverlay.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -10,11 +11,14 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/gameMenu.h"
+#include "graphics/presentation/headsetOverlay.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/tvOnly.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_internal.h"
+#include "libs/audioTap.h"
 #include "libs/controller.h"
 #include "libs/dialog.h"
 #include "libs/ime.h"
@@ -45,6 +49,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -306,33 +311,26 @@ void AddSystemFontFallbacks(ImGuiIO& io) {
 		return false;
 	};
 	bool found =
-	    add({"C:/Windows/Fonts/segoeui.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-	         "/Library/Fonts/Arial Unicode.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+	    add({"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 	         "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf"});
 	const auto  locale     = Common::Localization::LocaleName(Config::GetConsoleLanguage());
 	const char* noto_cjk[] = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 	                          "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
 	                          "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"};
 	if (locale == "ja-JP") {
-		found = add({"C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/YuGothM.ttc",
-		             "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", noto_cjk[0], noto_cjk[1],
+		found = add({noto_cjk[0], noto_cjk[1],
 		             noto_cjk[2]});
 	} else if (locale == "ko-KR") {
-		found = add({"C:/Windows/Fonts/malgun.ttf", "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-		             noto_cjk[0], noto_cjk[1], noto_cjk[2]});
+		found = add({noto_cjk[0], noto_cjk[1], noto_cjk[2]});
 	} else if (locale == "zh-Hans" || locale == "zh-Hant") {
 		found =
-		    add({locale == "zh-Hans" ? "C:/Windows/Fonts/msyh.ttc" : "C:/Windows/Fonts/msjh.ttc",
-		         "/System/Library/Fonts/PingFang.ttc", noto_cjk[0], noto_cjk[1], noto_cjk[2]});
+		    add({noto_cjk[0], noto_cjk[1], noto_cjk[2]});
 	} else if (locale == "th-TH") {
-		found = add({"C:/Windows/Fonts/leelawui.ttf", "C:/Windows/Fonts/tahoma.ttf",
-		             "/System/Library/Fonts/Supplemental/Ayuthaya.ttf",
-		             "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+		found = add({"/usr/share/fonts/truetype/tlwg/Garuda.ttf",
 		             "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
 		             "/usr/share/fonts/noto/NotoSansThai-Regular.ttf"});
 	} else if (locale == "ar-AE") {
-		found = add({"C:/Windows/Fonts/tahoma.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf",
-		             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		found = add({"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 		             "/usr/share/fonts/TTF/DejaVuSans.ttf",
 		             "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
 		             "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf"});
@@ -343,17 +341,14 @@ void AddSystemFontFallbacks(ImGuiIO& io) {
 	}
 }
 
-// menu V2: the menu's proportional font (menu-design.md section 5), a font of its own after the default one, so
-// every other overlay keeps ImGui's built-in font. Not loaded without the switch. (The button icons are drawn, not
+// The menu's proportional font (menu-design.md section 5), a font of its own after the default one, so
+// every other overlay keeps ImGui's built-in font. (The button icons are drawn, not
 // taken from a font: gameMenu.cpp V2DrawIcon.)
-ImFont* g_toast_font = nullptr; // menu V2: the trophy popup uses the menu's font too
+ImFont* g_toast_font = nullptr; // the trophy popup uses the menu's font too
 
 void AddGameMenuFont(ImGuiIO& io) {
-	if (!GameMenuV2()) {
-		return;
-	}
 	for (const char* path: {"/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-	                        "/usr/share/fonts/noto/NotoSans-Regular.ttf", "C:/Windows/Fonts/segoeui.ttf"}) {
+	                        "/usr/share/fonts/noto/NotoSans-Regular.ttf"}) {
 		std::error_code error;
 		if (std::filesystem::is_regular_file(path, error)) {
 			ImFontConfig config;
@@ -434,6 +429,7 @@ void RefreshVisibility() {
 		multiline          = (snapshot.ime.option & Ime::OPTION_MULTILINE) != 0;
 	}
 	const bool was_controller = std::exchange(g_controller_captured, capture_controller);
+	Controller::HoldHeadsetPads(2u, capture_controller);
 	if (capture_controller || was_controller) {
 		Controller::ResetInputState();
 	}
@@ -664,13 +660,18 @@ void CheckVulkanResult(VkResult result) {
 
 } // namespace
 
-void InitializeSplashScreen(const std::filesystem::path& sce_sys) {
+void InitializeSplashScreen(const std::filesystem::path& sce_sys, const std::filesystem::path& overlay) {
 	const auto language = Config::GetConsoleLanguage();
+	// overlay: the game's app overlay folder (common/appOverlay.h), whose picture of a name wins over the game's.
+	const auto pick = [&](const std::string& name) {
+		const auto over = Common::AppOverlayFile(overlay, "sce_sys/" + name);
+		return over.empty() ? sce_sys / name : over;
+	};
 	for (size_t i = 0; i < g_splash_paths.size(); ++i) {
 		auto& path = g_splash_paths[i];
-		path       = sce_sys / fmt::format("pic{}_{:02}.dds", i + 1, language);
+		path       = pick(fmt::format("pic{}_{:02}.dds", i + 1, language));
 		if (!Common::File::IsFileExisting(path)) {
-			path = sce_sys / fmt::format("pic{}.dds", i + 1);
+			path = pick(fmt::format("pic{}.dds", i + 1));
 		}
 	}
 	int32_t attribute = 0;
@@ -735,6 +736,7 @@ void ShutdownSystemOverlayInput() {
 		std::scoped_lock lock(g_visibility_mutex);
 		g_input_lifecycle_active = false;
 		g_session                = {};
+		Controller::HoldHeadsetPads(2u, false);
 		if (std::exchange(g_controller_captured, false)) {
 			Controller::ResetInputState();
 		}
@@ -822,10 +824,23 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 		return false;
 	}
 	if (keyboard_event && session.kind == OverlayKind::Dialog) {
-		if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
-		    (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER ||
-		     event.key.key == SDLK_ESCAPE)) {
-			SystemDialog::HostClose(generation);
+		const bool down = event.type == SDL_EVENT_KEY_DOWN;
+		if ((down && !event.key.repeat) || event.type == SDL_EVENT_KEY_UP) {
+			const bool accept = event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER;
+			const bool leave  = event.key.key == SDLK_ESCAPE;
+			// Enter and Escape close a one-button dialog; the game's own message box takes the keys as a pad's buttons.
+			if (!down || !(accept || leave) || !SystemDialog::HostClose(generation)) {
+				const int button = accept                         ? SDL_GAMEPAD_BUTTON_SOUTH
+				                   : leave                        ? SDL_GAMEPAD_BUTTON_EAST
+				                   : event.key.key == SDLK_LEFT   ? SDL_GAMEPAD_BUTTON_DPAD_LEFT
+				                   : event.key.key == SDLK_RIGHT  ? SDL_GAMEPAD_BUTTON_DPAD_RIGHT
+				                   : event.key.key == SDLK_UP     ? SDL_GAMEPAD_BUTTON_DPAD_UP
+				                   : event.key.key == SDLK_DOWN   ? SDL_GAMEPAD_BUTTON_DPAD_DOWN
+				                                                  : SDL_GAMEPAD_BUTTON_INVALID;
+				if (button != SDL_GAMEPAD_BUTTON_INVALID) {
+					QueueInput({InputKind::Button, session, button, down ? 1.0f : 0.0f, 0.0f});
+				}
+			}
 		}
 		return true;
 	}
@@ -931,6 +946,9 @@ struct SystemOverlay::Impl {
 	explicit Impl(GraphicContext& context): graphics(context) {}
 
 	~Impl() {
+		if (trophy_sound_stream != nullptr) {
+			Audio::Tap::Closing(trophy_sound_stream);
+		}
 		SDL_DestroyAudioStream(trophy_sound_stream);
 		SDL_free(trophy_sound_data);
 		if (trophy_sound_initialized) {
@@ -1010,6 +1028,7 @@ struct SystemOverlay::Impl {
 				LOGF("[Trophy] could not open audio stream: %s\n", SDL_GetError());
 				return;
 			}
+			Audio::Tap::Opened(trophy_sound_stream);
 		}
 		if (trophy_sound_stream != nullptr &&
 		    (!SDL_PutAudioStreamData(trophy_sound_stream, trophy_sound_data,
@@ -1065,37 +1084,6 @@ struct SystemOverlay::Impl {
 		stbi_image_free(pixels);
 		ImGui::RegisterUserTexture(texture.get());
 		LOGF("Loaded touchpad cursor image: %s\n", Common::PathToString(path).c_str());
-		return texture;
-	}
-
-	std::unique_ptr<ImTextureData> LoadTrophyIcon(std::span<const std::byte> encoded) {
-		if (encoded.empty() ||
-		    encoded.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-			return nullptr;
-		}
-
-		const auto* data   = reinterpret_cast<const stbi_uc*>(encoded.data());
-		const int   size   = static_cast<int>(encoded.size());
-		int         width  = 0;
-		int         height = 0;
-		if (!stbi_info_from_memory(data, size, &width, &height, nullptr) || width <= 0 ||
-		    height <= 0 || width > 512 || height > 512) {
-			LOGF("[Trophy] invalid icon or dimensions exceed 512x512\n");
-			return nullptr;
-		}
-		auto* pixels = stbi_load_from_memory(data, size, &width, &height, nullptr, 4);
-		if (pixels == nullptr) {
-			LOGF("[Trophy] could not decode trophy icon: %s\n", stbi_failure_reason());
-			return nullptr;
-		}
-
-		auto texture = std::make_unique<ImTextureData>();
-		texture->Create(ImTextureFormat_RGBA32, width, height);
-		std::memcpy(texture->Pixels, pixels,
-		            static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
-		texture->UseColors = true;
-		stbi_image_free(pixels);
-		ImGui::RegisterUserTexture(texture.get());
 		return texture;
 	}
 
@@ -1441,11 +1429,87 @@ struct SystemOverlay::Impl {
 		ImGui::End();
 	}
 
+	// The Home menu, or a controller's question to join, lies on top of the game's dialogs: a press or a click is not theirs then. (The menu
+	// takes the pads and the keys itself, but not the mouse, and a stick held as it opened stays held here.)
+	static bool Covered() {
+		return GameMenuOpen();
+	}
+
+	// The game's own message box: Left / Right move between its buttons, Cross presses the one with the focus, Circle is the last one.
+	void DrawMessage(const SystemDialog::HostSnapshot& snapshot, vk::Extent2D extent) {
+		const int count = static_cast<int>(snapshot.buttons.size());
+		if (focus_pending) {
+			message_focus  = snapshot.focus;
+			message_scroll = 0.0f;
+			focus_pending  = false;
+		}
+		const auto pressed = [](ImGuiKey pad, ImGuiKey stick) { return ImGui::IsKeyPressed(pad, false) || ImGui::IsKeyPressed(stick, false); };
+		const auto held    = [](ImGuiKey pad, ImGuiKey stick) { return ImGui::IsKeyDown(pad) || ImGui::IsKeyDown(stick); };
+		if (!Covered()) {
+			message_focus += (pressed(ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight) ? 1 : 0) -
+			                 (pressed(ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft) ? 1 : 0);
+		}
+		message_focus = std::clamp(message_focus, 0, std::max(count - 1, 0));
+		message_scroll += ((held(ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadLStickDown) ? 1.0f : 0.0f) -
+		                   (held(ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadLStickUp) ? 1.0f : 0.0f) + right_stick.y) *
+		                  static_cast<float>(extent.height) * 0.6f * ImGui::GetIO().DeltaTime;
+		const auto drawn = DrawMessageCard({snapshot.text, snapshot.buttons, message_focus, snapshot.bar, message_scroll, snapshot.circle}, extent);
+		message_scroll   = std::clamp(message_scroll, 0.0f, drawn.max_scroll);
+		if (Covered()) {
+			return;
+		}
+		if (drawn.hovered >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+			SystemDialog::HostAnswer(snapshot.generation, drawn.hovered + 1);
+		} else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)) {
+			SystemDialog::HostAnswer(snapshot.generation, message_focus + 1);
+		} else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+			SystemDialog::HostAnswer(snapshot.generation, 0);
+		}
+	}
+
+	// The game's list of saves: Up / Down (held: on and on) move, Cross or a click takes the row, Circle leaves where the game allows it.
+	void DrawSaveList(const SystemDialog::HostSnapshot& snapshot, vk::Extent2D extent) {
+		const int count = static_cast<int>(snapshot.rows.size());
+		if (focus_pending) {
+			message_focus = snapshot.focus;
+			focus_pending = false;
+		}
+		const auto moved = [](ImGuiKey pad, ImGuiKey stick) { return ImGui::IsKeyPressed(pad, true) || ImGui::IsKeyPressed(stick, true); };
+		if (!Covered()) {
+			message_focus += (moved(ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadLStickDown) ? 1 : 0) -
+			                 (moved(ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadLStickUp) ? 1 : 0);
+		}
+		message_focus = std::clamp(message_focus, 0, std::max(count - 1, 0));
+		std::vector<SaveCardRow> rows;
+		rows.reserve(snapshot.rows.size());
+		for (const auto& r: snapshot.rows) {
+			rows.push_back({r.title, r.sub_title, r.detail, r.when});
+		}
+		const int hovered = DrawSaveListCard(snapshot.text, rows, message_focus, snapshot.circle, extent);
+		if (Covered()) {
+			return;
+		}
+		if (hovered >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+			SystemDialog::HostAnswer(snapshot.generation, hovered + 1);
+		} else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)) {
+			SystemDialog::HostAnswer(snapshot.generation, message_focus + 1);
+		} else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+			SystemDialog::HostAnswer(snapshot.generation, 0);
+		}
+	}
+
 	void DrawDialog(const SystemDialog::HostSnapshot& snapshot, vk::Extent2D extent) {
+		if (snapshot.kind == SystemDialog::Kind::SaveList) {
+			DrawSaveList(snapshot, extent);
+			return;
+		}
+		if (snapshot.kind == SystemDialog::Kind::Message) {
+			DrawMessage(snapshot, extent);
+			return;
+		}
 		const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
 		const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
-		ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display,
-		                                              IM_COL32(0, 0, 0, 160));
+		DimBehind(ImGui::GetBackgroundDrawList(), display, 160);
 		ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always,
 		                        {0.5f, 0.5f});
 		ImGui::SetNextWindowSize(
@@ -1765,25 +1829,16 @@ struct SystemOverlay::Impl {
 			                                   ? PrepareTrophySubtitle(Config::GetConsoleLanguage())
 			                                   : trophy_notification->subtitle;
 			trophy_notification_born     = now;
-			if (GameMenuV2()) { // shrunk to the size it is drawn at (below): 175 px at 4K instead of up to 512
-				const float s             = static_cast<float>(frame_extent.height) / 2160.0f;
-				trophy_notification_image = DecodeMenuIcon(trophy_notification->icon_png, static_cast<int>(std::round(175.0f * s)));
-			} else {
-				trophy_notification_image = LoadTrophyIcon(trophy_notification->icon_png);
-			}
+			// shrunk to the size it is drawn at (below): 175 px at 4K instead of up to 512
+			const float s             = static_cast<float>(frame_extent.height) / 2160.0f;
+			trophy_notification_image = DecodeMenuIcon(trophy_notification->icon_png, static_cast<int>(std::round(175.0f * s)));
 			PlayTrophySound();
 		}
 		const float age = std::chrono::duration<float>(now - trophy_notification_born).count();
-		// Menu V2: the menu's card (its font, colours and corner radius), sized like the menu (s = 1 at 2160 lines);
-		// otherwise the original popup.
-		const bool   v2 = GameMenuV2();
-		ImFont*      tfont = v2 ? g_toast_font : nullptr;
+		// The menu's card (its font, colours and corner radius), sized like the menu (s = 1 at 2160 lines).
+		ImFont*      tfont = g_toast_font;
 		const float  ms = static_cast<float>(frame_extent.height) / 2160.0f;
-		const float screen_scale =
-		    v2 ? 2.08f * ms
-		       : std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
-		                             static_cast<float>(frame_extent.height) / 1080.0f),
-		                    0.65f, 1.25f);
+		const float  screen_scale = 2.08f * ms;
 		const float width = std::max(
 		    0.0f, std::min(520.0f * screen_scale, static_cast<float>(frame_extent.width) - 32.0f));
 		constexpr std::array GRADE_COLORS {
@@ -1806,12 +1861,12 @@ struct SystemOverlay::Impl {
 		const float block_height =
 		    static_cast<float>(title_lines.size()) * line_height + 28.0f * screen_scale;
 		const float  height   = std::max(base_height, block_height + 2.0f * text_padding);
-		const float  rounding = v2 ? 28.0f * ms : 14.0f * screen_scale;
+		const float  rounding = 28.0f * ms;
 		const float  fade_in  = std::clamp(age / 0.22f, 0.0f, 1.0f);
 		const float  fade_out = std::clamp((TOAST_LIFETIME - age) / 0.4f, 0.0f, 1.0f);
 		const float  alpha    = std::min(fade_in, fade_out);
 		const float  slide    = (1.0f - fade_in) * (width + 24.0f);
-		const float  margin = v2 ? static_cast<float>(frame_extent.height) * 0.05f : 32.0f; // (V2: the menu's 5 %)
+		const float  margin = static_cast<float>(frame_extent.height) * 0.05f; // (the menu's 5 %)
 		const ImVec2 top_left {static_cast<float>(frame_extent.width) - margin - width + slide,
 		                       std::max(margin, min_top + 12.0f)};
 		const ImVec2 bottom_right {top_left.x + width, top_left.y + height};
@@ -1822,7 +1877,7 @@ struct SystemOverlay::Impl {
 		draw->AddRectFilled({top_left.x + 3.0f, top_left.y + 5.0f},
 		                    {bottom_right.x + 3.0f, bottom_right.y + 5.0f}, fade(0, 0, 0, 90),
 		                    rounding);
-		draw->AddRectFilled(top_left, bottom_right, v2 ? fade(22, 25, 33, 248) : fade(24, 26, 32, 235), rounding);
+		draw->AddRectFilled(top_left, bottom_right, fade(22, 25, 33, 248), rounding);
 		draw->AddRect(top_left, bottom_right, fade(255, 255, 255, 28), rounding,
 		              ImDrawFlags_RoundCornersAll, 1.0f);
 
@@ -1879,6 +1934,7 @@ struct SystemOverlay::Impl {
 		OverlaySnapshot snapshot;
 		const bool      has_overlay = GetOverlaySnapshot(&snapshot);
 		const auto now = Clock::now();
+		GameMenuTick();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
 		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen() &&
@@ -1912,6 +1968,7 @@ struct SystemOverlay::Impl {
 		last_frame     = now;
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();
+		TvOnly::NewFrame();
 		DrawSplash(frame_extent);
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
 		GetOverlaySnapshot(&snapshot);
@@ -1958,9 +2015,135 @@ struct SystemOverlay::Impl {
 		command.endRendering();
 	}
 
+	// A backend of its own for the headset's picture: its pipeline is for that picture's format and never for HDR, and its
+	// vertex buffers do not take the turns of the TV's. The textures stay the TV's; sets of either fit both.
+	void EnsureHeadsetBackend() {
+		if (headset_context != nullptr) {
+			ImGui::SetCurrentContext(headset_context);
+			return;
+		}
+		headset_context = ImGui::CreateContext();
+		ImGui::SetCurrentContext(headset_context);
+		auto& io       = ImGui::GetIO();
+		io.IniFilename = nullptr;
+		io.LogFilename = nullptr;
+		constexpr VkFormat        format = VK_FORMAT_R8G8B8A8_UNORM;
+		ImGui_ImplVulkan_InitInfo info {};
+		info.ApiVersion                   = VK_API_VERSION_1_3;
+		info.Instance                     = static_cast<VkInstance>(graphics.instance);
+		info.PhysicalDevice               = static_cast<VkPhysicalDevice>(graphics.physical_device);
+		info.Device                       = static_cast<VkDevice>(graphics.device);
+		info.QueueFamily                  = graphics.queue_family;
+		info.Queue                        = static_cast<VkQueue>(graphics.queue);
+		info.DescriptorPoolSize           = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
+		info.MinImageCount                = 2; // (the GPU is done with one picture before the next is drawn)
+		info.ImageCount                   = 2;
+		info.UseDynamicRendering          = true;
+		info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+		info.PipelineInfoMain.PipelineRenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+		info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount    = 1;
+		info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
+		info.CheckVkResultFn = CheckVulkanResult;
+		EXIT_IF(!ImGui_ImplVulkan_Init(&info));
+	}
+
+	// What the frame draws, as one number: a menu that stands still is not drawn, read back and compared again.
+	static uint64_t DrawKey(const ImDrawData& data) {
+		uint64_t   key = XXH3_64bits(&data.DisplaySize, sizeof(data.DisplaySize));
+		const auto add = [&key](const auto& items) { key = XXH3_64bits_withSeed(items.Data, static_cast<size_t>(items.size_in_bytes()), key); };
+		for (const ImDrawList* list: data.CmdLists) {
+			add(list->CmdBuffer);
+			add(list->IdxBuffer);
+			add(list->VtxBuffer);
+		}
+		return key;
+	}
+
+	bool RecordForHeadset(vk::CommandBuffer command, Vr::HeadsetOverlay& headset) {
+		auto* data = ImGui::GetDrawData();
+		if (data == nullptr || data->TotalVtxCount == 0) {
+			headset.Nothing();
+			return false;
+		}
+		const auto target = headset.Begin(Vr::OverlaySizeFor(extent.width, extent.height));
+		if (!target) {
+			return false;
+		}
+		if (auto* background = static_cast<const ImGuiViewportP*>(ImGui::GetMainViewport())->BgFgDrawLists[0]; background != nullptr) {
+			TvOnly::TakeOut(*background); // (the TV's frame is recorded; nobody reads this draw data after us)
+		}
+		if (!headset.Fresh(DrawKey(*data), Libs::Controller::HeadsetPadsHeld())) {
+			return false;
+		}
+		const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to, vk::PipelineStageFlags2 stage, vk::AccessFlags2 access, vk::PipelineStageFlags2 next, vk::AccessFlags2 next_access) {
+			vk::ImageMemoryBarrier2 b {};
+			b.srcStageMask        = stage;
+			b.srcAccessMask       = access;
+			b.dstStageMask        = next;
+			b.dstAccessMask       = next_access;
+			b.oldLayout           = from;
+			b.newLayout           = to;
+			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image               = target->image;
+			b.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+			vk::DependencyInfo dependency {};
+			dependency.imageMemoryBarrierCount = 1;
+			dependency.pImageMemoryBarriers    = &b;
+			command.pipelineBarrier2(dependency);
+		};
+		using Stage  = vk::PipelineStageFlagBits2;
+		using Access = vk::AccessFlagBits2;
+		barrier(vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal, Stage::eColorAttachmentOutput, {}, Stage::eColorAttachmentOutput,
+		        Access::eColorAttachmentRead | Access::eColorAttachmentWrite);
+		const auto [width, height] = target->size;
+		vk::RenderingAttachmentInfo color {};
+		color.imageView   = target->view;
+		color.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+		color.loadOp      = vk::AttachmentLoadOp::eClear; // to nothing, seen through
+		color.storeOp     = vk::AttachmentStoreOp::eStore;
+		vk::RenderingInfo rendering {};
+		rendering.renderArea.extent    = vk::Extent2D {width, height};
+		rendering.layerCount           = 1;
+		rendering.colorAttachmentCount = 1;
+		rendering.pColorAttachments    = &color;
+		command.beginRendering(rendering);
+		EnsureHeadsetBackend();
+		auto* const  textures  = std::exchange(data->Textures, nullptr); // (up to date since Record, and the other backend's)
+		const ImVec2 scale     = data->FramebufferScale;
+		data->FramebufferScale = {(static_cast<float>(width) + 0.01f) / data->DisplaySize.x, (static_cast<float>(height) + 0.01f) / data->DisplaySize.y}; // (the backend cuts the product to whole pixels)
+		ImGui_ImplVulkan_RenderDrawData(data, static_cast<VkCommandBuffer>(command));
+		data->FramebufferScale = scale;
+		data->Textures         = textures;
+		ImGui::SetCurrentContext(imgui_context);
+		command.endRendering();
+		barrier(vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eTransferSrcOptimal, Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite, Stage::eTransfer,
+		        Access::eTransferRead);
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		copy.imageExtent      = vk::Extent3D {width, height, 1};
+		command.copyImageToBuffer(target->image, vk::ImageLayout::eTransferSrcOptimal, target->buffer, 1, &copy);
+		vk::MemoryBarrier2 host {};
+		host.srcStageMask  = Stage::eTransfer;
+		host.srcAccessMask = Access::eTransferWrite;
+		host.dstStageMask  = Stage::eHost;
+		host.dstAccessMask = Access::eHostRead;
+		vk::DependencyInfo to_host {};
+		to_host.memoryBarrierCount = 1;
+		to_host.pMemoryBarriers    = &host;
+		command.pipelineBarrier2(to_host);
+		return true;
+	}
+
 	void ReleaseVulkan() {
 		if (!vulkan_initialized) {
 			return;
+		}
+		if (headset_context != nullptr) {
+			ImGui::SetCurrentContext(headset_context);
+			ImGui_ImplVulkan_Shutdown();
+			ImGui::DestroyContext(headset_context);
+			headset_context = nullptr;
 		}
 		ImGui::SetCurrentContext(imgui_context);
 		splash_dds = {};
@@ -1970,6 +2153,7 @@ struct SystemOverlay::Impl {
 
 	GraphicContext&                       graphics;
 	ImGuiContext*                         imgui_context      = nullptr;
+	ImGuiContext*                         headset_context    = nullptr; // EnsureHeadsetBackend
 	bool                                  vulkan_initialized = false;
 	bool                                  shift              = false;
 	bool                                  symbol_mode        = false;
@@ -1978,6 +2162,8 @@ struct SystemOverlay::Impl {
 	float                                 button_height      = 42.0f;
 	ImVec2                                panel_offset {};
 	ImVec2                                right_stick {};
+	int                                   message_focus  = 0; // the game's message box: the button with the focus, the text's scroll
+	float                                 message_scroll = 0.0f;
 	OverlaySession                              session;
 	std::unique_ptr<ImTextureData>              trophy_notification_image;
 	std::unique_ptr<ImTextureData>              hand_cursor_image;
@@ -2017,6 +2203,10 @@ bool SystemOverlay::PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_
 
 void SystemOverlay::Record(vk::CommandBuffer command, vk::ImageView target) {
 	m_impl->Record(command, target);
+}
+
+bool SystemOverlay::RecordForHeadset(vk::CommandBuffer command, Vr::HeadsetOverlay& headset) {
+	return m_impl->RecordForHeadset(command, headset);
 }
 
 void SystemOverlay::ReleaseVulkan() {

@@ -2,19 +2,25 @@
 
 #include "common/assert.h"
 #include "common/deviceThread.h"
+#include "common/dipRecorder.h"
+#include "common/liveFlags.h"
+#include "common/soundStats.h"
 #include "common/threads.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <new>
@@ -26,9 +32,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
-#endif
 
 namespace Libs::Audio {
 
@@ -144,8 +148,33 @@ struct AcmComplexFft {
 			std::swap(re[i], re[j]);
 			std::swap(im[i], im[j]);
 		}
+		uint32_t done = 0; // samples the wide form below has taken through the stages of length 2 and 4
+		// Both stages in registers, two groups of four at a time (intrinsics: the compiler leaves these strided loops scalar).
+		// The same sums as the two loops below: a subtraction is the addition of the negated value, to the bit.
+		{
+			const float  s      = inverse ? -0.0f : 0.0f;
+			const __m256 odd    = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+			const __m256 re_neg = _mm256_xor_ps(_mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f),
+			                                    _mm256_setr_ps(0.0f, s, 0.0f, s, 0.0f, s, 0.0f, s));
+			const __m256 im_neg = _mm256_xor_ps(_mm256_setr_ps(0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f, 0.0f),
+			                                    _mm256_setr_ps(0.0f, s, 0.0f, s, 0.0f, s, 0.0f, s));
+			for (; done + 8 <= n; done += 8) {
+				__m256 r = _mm256_loadu_ps(re + done);
+				__m256 i = _mm256_loadu_ps(im + done);
+				// [a + b, a - b] of each pair
+				r = _mm256_add_ps(_mm256_moveldup_ps(r), _mm256_xor_ps(_mm256_movehdup_ps(r), odd));
+				i = _mm256_add_ps(_mm256_moveldup_ps(i), _mm256_xor_ps(_mm256_movehdup_ps(i), odd));
+				// [0 1 0 1] and what is added to it: of re [r2 i3 r2 i3], of im [i2 r3 i2 r3], with the signs above
+				const __m256 r_hi = _mm256_permute_ps(_mm256_shuffle_ps(r, i, _MM_SHUFFLE(3, 3, 2, 2)), _MM_SHUFFLE(2, 0, 2, 0));
+				const __m256 i_hi = _mm256_permute_ps(_mm256_shuffle_ps(i, r, _MM_SHUFFLE(3, 3, 2, 2)), _MM_SHUFFLE(2, 0, 2, 0));
+				const __m256 r_lo = _mm256_permute_ps(r, _MM_SHUFFLE(1, 0, 1, 0));
+				const __m256 i_lo = _mm256_permute_ps(i, _MM_SHUFFLE(1, 0, 1, 0));
+				_mm256_storeu_ps(re + done, _mm256_add_ps(r_lo, _mm256_xor_ps(r_hi, re_neg)));
+				_mm256_storeu_ps(im + done, _mm256_add_ps(i_lo, _mm256_xor_ps(i_hi, im_neg)));
+			}
+		}
 		// Stage len = 2 (twiddle (1, 0)): adds and subtracts.
-		for (uint32_t a = 0; a + 1 < n; a += 2) {
+		for (uint32_t a = done; a + 1 < n; a += 2) {
 			const float ar = re[a], ai = im[a];
 			const float br = re[a + 1], bi = im[a + 1];
 			re[a]     = ar + br;
@@ -156,7 +185,7 @@ struct AcmComplexFft {
 		// Stage len = 4 (twiddles (1, 0) and (0, -1), the inverse's (0, +1)): no multiplies.
 		if (n >= 4) {
 			const float sign = inverse ? -1.0f : 1.0f;
-			for (uint32_t a = 0; a < n; a += 4) {
+			for (uint32_t a = done; a < n; a += 4) {
 				const float ar0 = re[a], ai0 = im[a], br0 = re[a + 2], bi0 = im[a + 2];
 				re[a]     = ar0 + br0;
 				im[a]     = ai0 + bi0;
@@ -171,7 +200,6 @@ struct AcmComplexFft {
 		}
 		const float* const cos_base = cosine.data();
 		const float* const sin_base = inverse ? neg_sine.data() : sine.data();
-#if defined(__AVX2__) && defined(__FMA__)
 		// Stage len = 8: 4 wide.
 		if (n >= 8) {
 			const __m128 vc = _mm_loadu_ps(cos_base + 4);
@@ -215,27 +243,6 @@ struct AcmComplexFft {
 				}
 			}
 		}
-#else
-		for (uint32_t len = 8; len <= n; len <<= 1) {
-			const uint32_t          half = len / 2;
-			const float* __restrict tc   = cos_base + half;
-			const float* __restrict ts   = sin_base + half;
-			for (uint32_t start = 0; start < n; start += len) {
-				float* __restrict ar = re + start;
-				float* __restrict ai = im + start;
-				float* __restrict br = re + start + half;
-				float* __restrict bi = im + start + half;
-				for (uint32_t k = 0; k < half; k++) {
-					const float c = tc[k], s = ts[k];
-					const float tr = br[k] * c - bi[k] * s, ti = br[k] * s + bi[k] * c;
-					br[k] = ar[k] - tr;
-					bi[k] = ai[k] - ti;
-					ar[k] += tr;
-					ai[k] += ti;
-				}
-			}
-		}
-#endif
 	}
 };
 // The transform of a real signal of n samples (twice a block: 256 to 2048) through a complex one of n / 2: half the work
@@ -254,46 +261,64 @@ struct AcmFftPlan {
 			wi[k]          = static_cast<float>(std::sin(a));
 		}
 	}
-	void Forward(const float* x, float* re, float* im) const {
+	// The loops below are plain ones that the compiler vectorizes: every array through a __restrict pointer of its own, the
+	// bins that mirror each other read backwards instead of through a mask, the two bins that mirror themselves apart.
+	void Forward(const float* __restrict x, float* __restrict re, float* __restrict im) const {
+		float* __restrict zr_p = zr.data();
+		float* __restrict zi_p = zi.data();
 		for (uint32_t m = 0; m < half; m++) {
-			zr[m] = x[2 * m];
-			zi[m] = x[2 * m + 1];
+			zr_p[m] = x[2 * static_cast<size_t>(m)];
+			zi_p[m] = x[2 * static_cast<size_t>(m) + 1];
 		}
-		fft.Run(zr.data(), zi.data(), false);
-		// The split step. half is a power of two (acm_plan takes n = 256..8192 only), so k % half and (half - k) % half
-		// are masks: the same indices and the same float expressions in the same order as before, so the same bits
-		// (-ffp-contract=off), at about 1.4x the speed of the modulo form (it divided twice per bin).
-		const uint32_t mask = half - 1;
-		const float* __restrict zr_p = zr.data();
-		const float* __restrict zi_p = zi.data();
+		fft.Run(zr_p, zi_p, false);
+		// The split step: bin k from the values k and half - k (both modulo half), the same float expressions in the same
+		// order for every bin (-ffp-contract=off).
 		const float* __restrict wr_p = wr.data();
 		const float* __restrict wi_p = wi.data();
-		float* __restrict       re_p = re;
-		float* __restrict       im_p = im;
-		for (uint32_t k = 0; k <= half; k++) {
-			const uint32_t a = k & mask, b = (half - k) & mask;
-			const float    er = 0.5f * (zr_p[a] + zr_p[b]), ei = 0.5f * (zi_p[a] - zi_p[b]);
-			const float    odd_r = 0.5f * (zi_p[a] + zi_p[b]), odd_i = -0.5f * (zr_p[a] - zr_p[b]);
-			re_p[k] = er + wr_p[k] * odd_r - wi_p[k] * odd_i;
-			im_p[k] = ei + wr_p[k] * odd_i + wi_p[k] * odd_r;
+		const auto bin = [&](size_t k, size_t a, size_t b) {
+			const float er = 0.5f * (zr_p[a] + zr_p[b]), ei = 0.5f * (zi_p[a] - zi_p[b]);
+			const float odd_r = 0.5f * (zi_p[a] + zi_p[b]), odd_i = -0.5f * (zr_p[a] - zr_p[b]);
+			re[k] = er + wr_p[k] * odd_r - wi_p[k] * odd_i;
+			im[k] = ei + wr_p[k] * odd_i + wi_p[k] * odd_r;
+		};
+		const size_t h = half;
+		bin(0, 0, 0);
+		for (size_t k = 1; k < h; k++) {
+			bin(k, k, h - k);
 		}
+		bin(h, 0, 0);
 	}
-	void Inverse(const float* re, const float* im, float* x) const {
-		for (uint32_t k = 0; k < half; k++) {
-			const uint32_t j  = half - k;
-			const float    er = re[k] + re[j], ei = im[k] - im[j];
-			const float    dr = re[k] - re[j], di = im[k] + im[j];
-			const float    odd_r = dr * wr[k] + di * wi[k], odd_i = di * wr[k] - dr * wi[k];
-			zr[k] = er - odd_i;
-			zi[k] = ei + odd_r;
+	void Inverse(const float* __restrict re, const float* __restrict im, float* __restrict x) const {
+		float* __restrict       zr_p = zr.data();
+		float* __restrict       zi_p = zi.data();
+		const float* __restrict wr_p = wr.data();
+		const float* __restrict wi_p = wi.data();
+		const size_t            h    = half;
+		for (size_t k = 0; k < h; k++) {
+			const size_t j  = h - k;
+			const float  er = re[k] + re[j], ei = im[k] - im[j];
+			const float  dr = re[k] - re[j], di = im[k] + im[j];
+			const float  odd_r = dr * wr_p[k] + di * wi_p[k], odd_i = di * wr_p[k] - dr * wi_p[k];
+			zr_p[k] = er - odd_i;
+			zi_p[k] = ei + odd_r;
 		}
-		fft.Run(zr.data(), zi.data(), true);
-		for (uint32_t m = 0; m < half; m++) {
-			x[2 * m]     = zr[m];
-			x[2 * m + 1] = zi[m];
+		fft.Run(zr_p, zi_p, true);
+		for (size_t m = 0; m < h; m++) {
+			x[2 * m]     = zr_p[m];
+			x[2 * m + 1] = zi_p[m];
 		}
 	}
 };
+// Samples of the title's, an infinity or a NaN as 0. True: one of them is not 0.
+static bool acm_take_samples(float* __restrict out, const float* __restrict in, size_t count) {
+	uint32_t loud = 0; // (not a bool with ||: that is a branch a sample, which cannot be vectorized)
+	for (size_t i = 0; i < count; i++) {
+		const float v = std::fabs(in[i]) <= std::numeric_limits<float>::max() ? in[i] : 0.0f;
+		out[i]        = v;
+		loud |= static_cast<uint32_t>(v != 0.0f);
+	}
+	return loud != 0;
+}
 static const AcmFftPlan* acm_plan(uint32_t n) { // (under g_acm_conv_mutex)
 	static std::unordered_map<uint32_t, AcmFftPlan> plans;
 	if (n != 256 && n != 512 && n != 1024 && n != 2048 && n != 4096 && n != 8192) {
@@ -399,6 +424,15 @@ static uint64_t acm_block_tag(const float* block, uint32_t block_size) {
 	return (h ^ (h >> 33u)) | 1u;
 }
 
+// The words acm_block_tag reads, asked for ahead: the blocks a job checks are cold, and asked for together their misses overlap.
+static void acm_block_tag_prefetch(const float* block, uint32_t block_size) {
+	const uint32_t stride = block_size / 12u;
+	for (uint32_t i = 0; i < 12u; i++) {
+		__builtin_prefetch(block + static_cast<size_t>(i) * stride);
+	}
+	__builtin_prefetch(block + block_size - 2u);
+}
+
 // The spectrum of [first | second] (each blockSize samples; null: zeros) into slot `index` of `spectra`.
 static void acm_block_spectrum(AcmSpectra* spectra, uint32_t index, const float* first, const float* second, const AcmFftPlan& plan,
                                std::vector<float>* work_re, std::vector<float>* work_im) {
@@ -408,20 +442,12 @@ static void acm_block_spectrum(AcmSpectra* spectra, uint32_t index, const float*
 	float* const x    = work_re->data();
 	bool         loud = false;
 	if (first != nullptr) {
-		for (uint32_t i = 0; i < b; i++) {
-			const float v = std::isfinite(first[i]) ? first[i] : 0.0f;
-			x[i]          = v;
-			loud          = loud || v != 0.0f;
-		}
+		loud = acm_take_samples(x, first, b);
 	} else {
 		std::memset(x, 0, static_cast<size_t>(b) * sizeof(float));
 	}
 	if (second != nullptr) {
-		for (uint32_t i = 0; i < b; i++) {
-			const float v = std::isfinite(second[i]) ? second[i] : 0.0f;
-			x[b + i]      = v;
-			loud          = loud || v != 0.0f;
-		}
+		loud = acm_take_samples(x + b, second, b) || loud;
 	} else {
 		std::memset(x + b, 0, static_cast<size_t>(b) * sizeof(float));
 	}
@@ -475,6 +501,7 @@ struct AcmTailFilter {
 struct AcmTailOut {
 	uint64_t           group = ~0ull, seed = 0, epoch = 0;
 	bool               loud = false;
+	bool               ahead = false; // made ahead (KYTY_ACM_AHEAD), not taken yet
 	AcmArray<float>    y; // the group's P samples, normalized, before the gain
 	int64_t            used_ms = 0;
 };
@@ -483,11 +510,14 @@ static std::unordered_map<uintptr_t, AcmTailInput>                        g_acm_
 static std::map<std::pair<uintptr_t, uint32_t>, AcmTailFilter>            g_acm_tail_filters;
 static std::map<std::pair<uintptr_t, uintptr_t>, AcmTailOut>              g_acm_tail_outs;
 
+static void acm_ahead_settle();
 static void acm_tail_push(AcmTailInput& t, const float* x, const AcmFftPlan& big, std::vector<float>* work) {
 	const uint32_t b = t.b, p = kAcmTailFactor * b;
 	float*         dst = t.seg.data() + static_cast<size_t>(t.jobs % kAcmTailFactor) * b;
-	for (uint32_t i = 0; i < b; i++) {
-		dst[i] = x != nullptr && std::isfinite(x[i]) ? x[i] : 0.0f;
+	if (x != nullptr) {
+		acm_take_samples(dst, x, b);
+	} else {
+		std::memset(dst, 0, static_cast<size_t>(b) * sizeof(float));
 	}
 	t.jobs++;
 	if (t.jobs % kAcmTailFactor != 0) {
@@ -521,6 +551,7 @@ static AcmTailInput& acm_tail_input(uintptr_t ring, uint32_t b, uint32_t ring_bl
 	                         current == (t.last_current + ring_blocks - 1) % ring_blocks &&
 	                         available == std::min(t.last_available + 1, ring_blocks);
 	if (!in_step) {
+		acm_ahead_settle();
 		const uint32_t p = kAcmTailFactor * b;
 		t.b              = b;
 		t.ring_blocks    = ring_blocks;
@@ -548,6 +579,7 @@ static AcmTailFilter& acm_tail_filter(uintptr_t taps, uint32_t b, uint32_t block
 	AcmTailFilter& f = g_acm_tail_filters[{taps, blocks}];
 	f.used_ms        = g_acm_job_ms;
 	if (f.b != b || f.blocks != blocks) {
+		acm_ahead_settle();
 		const uint32_t p = kAcmTailFactor * b;
 		f.b              = b;
 		f.blocks         = blocks;
@@ -567,6 +599,7 @@ static void acm_tail_filter_make(AcmTailFilter& f, const unsigned char* tap_base
 		if (f.state[c] != 0) {
 			continue;
 		}
+		acm_ahead_settle();
 		work->assign(2 * p, 0.0f);
 		bool loud = false;
 		for (uint32_t j = 0; j < kAcmTailFactor; j++) {
@@ -575,11 +608,7 @@ static void acm_tail_filter_make(AcmTailFilter& f, const unsigned char* tap_base
 				break;
 			}
 			const auto* tap = reinterpret_cast<const float*>(tap_base + static_cast<size_t>(k) * filter_slot);
-			for (uint32_t i = 0; i < b; i++) {
-				const float v                      = std::isfinite(tap[i]) ? tap[i] : 0.0f;
-				(*work)[static_cast<size_t>(j) * b + i] = v;
-				loud                               = loud || v != 0.0f;
-			}
+			loud = acm_take_samples(work->data() + static_cast<size_t>(j) * b, tap, b) || loud;
 		}
 		float* re = f.re.data() + static_cast<size_t>(c) * (p + 1);
 		float* im = f.im.data() + static_cast<size_t>(c) * (p + 1);
@@ -590,26 +619,46 @@ static void acm_tail_filter_make(AcmTailFilter& f, const unsigned char* tap_base
 		f.epoch++;
 	}
 }
-// The group's tail samples for one history and one filter (made once per group, again if the filter changed).
-static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const AcmTailInput& t, const AcmTailFilter& f,
-                                         const AcmFftPlan& big, std::vector<float>* work, std::vector<float>* sum_re,
-                                         std::vector<float>* sum_im, uint64_t* products) {
-	AcmTailOut&    o     = g_acm_tail_outs[{ring, taps}];
-	o.used_ms            = g_acm_job_ms;
-	const uint64_t group = (t.jobs - 1) / kAcmTailFactor;
-	if (o.group == group && o.seed == t.seed && o.epoch == f.epoch) {
-		return o;
+// KYTY_ACM_AHEAD=1: the tail of a group of kAcmTailFactor jobs only needs what the history held when the group
+// before it ended, so a thread of Kyty's own makes it ahead, between two batches, from the copies in these tables (never
+// from the title's memory, which may be gone by then). The title's thread finds it made; when it is not (the thread was
+// late, the filter changed, a new history), it makes it itself as without the option: the sound never waits. =2 (test):
+// the title's thread makes every tail again and compares.
+//
+// The thread computes without g_acm_conv_mutex, into arrays of its own. While it does (g_acm_ahead_busy), whoever holds
+// the mutex must not drop, reshape or remake what it reads: acm_ahead_settle() first. Feeding a history is fine: the
+// segment being written is never one the group reads (AcmTailInput::depth has two to spare).
+static const int g_acm_ahead = [] {
+	const char* v = std::getenv("KYTY_ACM_AHEAD");
+	return v != nullptr ? std::atoi(v) : 0;
+}();
+static std::atomic<bool> g_acm_ahead_busy {false};
+static uint64_t          g_acm_ahead_hits = 0, g_acm_ahead_late = 0, g_acm_ahead_settled = 0, g_acm_ahead_differ = 0; // (under g_acm_conv_mutex)
+static void              acm_ahead_settle() { // (under g_acm_conv_mutex)
+	if (!g_acm_ahead_busy.load(std::memory_order_acquire)) {
+		return;
 	}
+	g_acm_ahead_settled++;
+	for (uint32_t n = 0; g_acm_ahead_busy.load(std::memory_order_acquire); n++) {
+		if (n < 2000) {
+			__builtin_ia32_pause();
+		} else {
+			std::this_thread::sleep_for(std::chrono::microseconds(20));
+		}
+	}
+}
+
+// The tail samples of `group` for one history (which has `segments` full ones) and one filter. False: silence.
+static bool acm_tail_compute(const AcmTailInput& t, uint64_t segments, const AcmTailFilter& f, uint64_t group, const AcmFftPlan& big,
+                             std::vector<float>* work, std::vector<float>* sum_re, std::vector<float>* sum_im, AcmArray<float>* y,
+                             uint64_t* products) {
 	const uint32_t b = t.b, p = kAcmTailFactor * b;
-	o.group = group;
-	o.seed  = t.seed;
-	o.epoch = f.epoch;
 	sum_re->assign(p + 1, 0.0f);
 	sum_im->assign(p + 1, 0.0f);
 	bool loud = false;
 	for (uint32_t m = 0; m < f.chunks && m + 1 <= group; m++) {
 		const uint64_t q = group - 1 - m; // the segment whose [S(q-1) | S(q)] spectrum partition m takes
-		if (t.segments - q > t.depth) {
+		if (segments - q > t.depth) {
 			break; // (cannot happen: depth covers the ring)
 		}
 		const uint32_t slot = static_cast<uint32_t>(q % t.depth);
@@ -629,18 +678,143 @@ static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const A
 		loud = true;
 		(*products)++;
 	}
-	o.loud = loud;
 	if (!loud) {
-		return o;
+		return false;
 	}
 	work->resize(2 * p);
 	big.Inverse(sum_re->data(), sum_im->data(), work->data());
-	o.y.resize(p);
+	y->resize(p);
 	const float scale = 1.0f / static_cast<float>(2 * p);
 	for (uint32_t i = 0; i < p; i++) {
-		o.y[i] = (*work)[p + i] * scale;
+		(*y)[i] = (*work)[p + i] * scale;
 	}
+	return true;
+}
+// The group's tail samples for one history and one filter (made once per group, again if the filter changed).
+static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const AcmTailInput& t, const AcmTailFilter& f,
+                                         const AcmFftPlan& big, std::vector<float>* work, std::vector<float>* sum_re,
+                                         std::vector<float>* sum_im, uint64_t* products) {
+	AcmTailOut&    o     = g_acm_tail_outs[{ring, taps}];
+	o.used_ms            = g_acm_job_ms;
+	const uint64_t group = (t.jobs - 1) / kAcmTailFactor;
+	if (o.group == group && o.seed == t.seed && o.epoch == f.epoch) {
+		if (g_acm_ahead != 0 && o.ahead) {
+			o.ahead = false;
+			g_acm_ahead_hits++;
+			if (g_acm_ahead == 2) {
+				static AcmArray<float> again;
+				const bool             loud = acm_tail_compute(t, t.segments, f, group, big, work, sum_re, sum_im, &again, products);
+				if (loud != o.loud || (loud && std::memcmp(again.data(), o.y.data(), again.size() * sizeof(float)) != 0)) {
+					g_acm_ahead_differ++;
+				}
+			}
+		}
+		return o;
+	}
+	g_acm_ahead_late += g_acm_ahead != 0 ? 1u : 0u;
+	o.group = group;
+	o.seed  = t.seed;
+	o.epoch = f.epoch;
+	o.ahead = false;
+	o.loud  = acm_tail_compute(t, t.segments, f, group, big, work, sum_re, sum_im, &o.y, products);
 	return o;
+}
+
+// The tails to make ahead: named by the job that ends a group, taken by the thread once the batch is through.
+struct AcmAheadWork {
+	uintptr_t ring = 0, taps = 0;
+	uint32_t  blocks = 0; // (the filter's key, with taps)
+};
+static std::vector<AcmAheadWork> g_acm_ahead_work; // (under g_acm_conv_mutex)
+static std::mutex&               g_acm_ahead_mutex = *new std::mutex; // (never destroyed: see g_acm_async_mutex)
+static std::condition_variable&  g_acm_ahead_cv    = *new std::condition_variable;
+static bool                      g_acm_ahead_go    = false;
+static void acm_ahead_main() {
+	pthread_setname_np(pthread_self(), "kyty-acm-ahead");
+	Common::Thread::RunAsDevice("KYTY_AUDIO_RT");
+	std::unordered_map<uint32_t, AcmFftPlan> plans; // (a plan has work arrays: its own)
+	std::vector<float>                       work, sum_re, sum_im;
+	AcmArray<float>                          y;
+	for (;;) {
+		{
+			std::unique_lock lock(g_acm_ahead_mutex);
+			g_acm_ahead_cv.wait(lock, [] { return g_acm_ahead_go; });
+			g_acm_ahead_go = false;
+		}
+		for (;;) {
+			const AcmTailInput*  t = nullptr;
+			const AcmTailFilter* f = nullptr;
+			AcmAheadWork         w;
+			uint64_t             group = 0, segments = 0, seed = 0, epoch = 0, products = 0;
+			{
+				std::lock_guard lock(g_acm_conv_mutex);
+				if (g_acm_ahead_work.empty()) {
+					break;
+				}
+				w = g_acm_ahead_work.back();
+				g_acm_ahead_work.pop_back();
+				const auto ti = g_acm_tail_inputs.find(w.ring);
+				const auto fi = g_acm_tail_filters.find({w.taps, w.blocks});
+				const auto oi = g_acm_tail_outs.find({w.ring, w.taps});
+				if (ti == g_acm_tail_inputs.end() || fi == g_acm_tail_filters.end() || oi == g_acm_tail_outs.end() || !ti->second.seeded ||
+				    ti->second.b != fi->second.b || ti->second.jobs % kAcmTailFactor != 0) {
+					continue; // (gone, or its next group has begun: the title's thread made it)
+				}
+				if (oi->second.ahead && oi->second.group == ti->second.jobs / kAcmTailFactor && oi->second.seed == ti->second.seed) {
+					continue; // (named twice)
+				}
+				t        = &ti->second;
+				f        = &fi->second;
+				group    = t->jobs / kAcmTailFactor;
+				segments = t->segments;
+				seed     = t->seed;
+				epoch    = f->epoch;
+				g_acm_ahead_busy.store(true, std::memory_order_release);
+			}
+			const uint32_t n    = 2 * kAcmTailFactor * t->b;
+			const auto     plan = plans.try_emplace(n, n).first;
+			const bool     loud = acm_tail_compute(*t, segments, *f, group, plan->second, &work, &sum_re, &sum_im, &y, &products);
+			g_acm_ahead_busy.store(false, std::memory_order_release);
+			std::lock_guard lock(g_acm_conv_mutex);
+			const auto      oi = g_acm_tail_outs.find({w.ring, w.taps});
+			const auto      ti = g_acm_tail_inputs.find(w.ring);
+			if (oi == g_acm_tail_outs.end() || ti == g_acm_tail_inputs.end() || ti->second.seed != seed ||
+			    ti->second.jobs != group * kAcmTailFactor) {
+				continue; // (too late for the group's first job)
+			}
+			AcmTailOut& o = oi->second;
+			o.group       = group;
+			o.seed        = seed;
+			o.epoch       = epoch;
+			o.loud        = loud;
+			o.ahead       = true;
+			if (loud) {
+				o.y.swap(y);
+			}
+		}
+	}
+}
+// After a batch's jobs (without g_acm_conv_mutex): the thread makes the tails they named.
+static void acm_ahead_start() {
+	if (g_acm_ahead == 0) {
+		return;
+	}
+	{
+		std::lock_guard lock(g_acm_conv_mutex);
+		if (g_acm_ahead_work.empty()) {
+			return;
+		}
+	}
+	static const bool started = [] {
+		std::thread(acm_ahead_main).detach();
+		return true;
+	}();
+	(void)started;
+	{
+		std::lock_guard lock(g_acm_ahead_mutex);
+		g_acm_ahead_go = true;
+	}
+	g_acm_ahead_cv.notify_one();
 }
 
 // The output slots sceAcm_FFT filled: they hold samples (see above). A filter whose first block is not one of them was
@@ -692,12 +866,8 @@ static void acm_fft_slots_trim() { // (under g_acm_fft_slots_mutex)
 }
 
 static float acm_half(uint16_t h) {
-	const uint32_t e = (h >> 10u) & 31u, m = h & 1023u;
-	if (e == 31) {
-		return 0.0f; // (infinity, NaN: not a sample)
-	}
-	const float v = e == 0 ? std::ldexp(static_cast<float>(m), -24) : std::ldexp(static_cast<float>(m | 1024u), static_cast<int>(e) - 25);
-	return (h & 0x8000u) != 0 ? -v : v;
+	const float f = _cvtsh_ss(h); // (exact; the compiler makes a loop of these 8 wide)
+	return std::fabs(f) <= std::numeric_limits<float>::max() ? f : 0.0f;
 }
 
 // A filter a title prepared without sceAcm_FFT, as its sound engine ships them: each block is the spectrum of
@@ -761,17 +931,21 @@ static const unsigned char* acm_title_filter(const unsigned char* base, const ui
 		}
 		re.assign(b + 1, 0.0f);
 		im.assign(b + 1, 0.0f);
-		for (uint32_t bin = 0; bin < bins; bin++) {
-			if (format == 0) {
+		// (a loop a format, the values copied out first: the compiler vectorizes neither with the choice inside)
+		float* __restrict re_p = re.data();
+		float* __restrict im_p = im.data();
+		if (format == 0) {
+			for (uint32_t bin = 0; bin < bins; bin++) {
 				float pair[2];
 				std::memcpy(pair, src + static_cast<size_t>(bin) * 8, sizeof(pair));
-				re[bin] = std::isfinite(pair[0]) ? pair[0] : 0.0f;
-				im[bin] = std::isfinite(pair[1]) ? pair[1] : 0.0f;
-			} else {
-				uint16_t pair[2];
-				std::memcpy(pair, src + static_cast<size_t>(bin) * 4, sizeof(pair));
-				re[bin] = acm_half(pair[0]);
-				im[bin] = acm_half(pair[1]);
+				re_p[bin] = std::isfinite(pair[0]) ? pair[0] : 0.0f;
+				im_p[bin] = std::isfinite(pair[1]) ? pair[1] : 0.0f;
+			}
+		} else {
+			const auto* halves = reinterpret_cast<const uint16_t*>(src); // (bytes is a multiple of 4, base the title's buffer)
+			for (uint32_t bin = 0; bin < bins; bin++) {
+				re_p[bin] = acm_half(halves[2 * static_cast<size_t>(bin)]);
+				im_p[bin] = acm_half(halves[2 * static_cast<size_t>(bin) + 1]);
 			}
 		}
 		im[0] = 0.0f;
@@ -872,6 +1046,7 @@ static void acm_cache_sweep(int64_t now_ms) {
 		return;
 	}
 	g_acm_cache_sweep_ms = now_ms;
+	acm_ahead_settle();
 	constexpr int64_t     least_ms = 2000;
 	static const int64_t  limit_ms = acm_cache_setting("KYTY_ACM_CACHE_IDLE_S", 30, 2) * 1000;
 	static const uint64_t cap      = static_cast<uint64_t>(acm_cache_setting("KYTY_ACM_CACHE_MIB", 256, 1)) << 20u;
@@ -924,6 +1099,8 @@ static void acm_cache_sweep(int64_t now_ms) {
 // Every table emptied (the last context is gone: nothing of the title's is left to convolve).
 static void acm_cache_clear() {
 	std::lock_guard lock(g_acm_conv_mutex);
+	acm_ahead_settle();
+	g_acm_ahead_work.clear();
 	g_acm_cache_dropped += g_acm_histories.size() + g_acm_filters.size() + g_acm_tail_inputs.size() + g_acm_tail_filters.size() +
 	                       g_acm_tail_outs.size() + g_acm_title_filters.size();
 	g_acm_histories.clear();
@@ -936,6 +1113,7 @@ static void acm_cache_clear() {
 }
 
 static void acm_conv_run(const AcmConvJob& job) {
+	const Common::DipRecorder::Scope dip(Common::DipRecorder::Kind::Sound, 1000);
 	const uint32_t count = job.count;
 	const uint32_t b = job.b, blocks = job.blocks, channels = job.channels;
 	if (b == 0) {
@@ -973,7 +1151,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 		// output is silent, to see what the reverb's CPU time costs the title's frames.
 		static const bool bypass = [] {
 			const char* v = std::getenv("KYTY_ACM_BYPASS");
-			return v != nullptr && v[0] == '1';
+			return (v != nullptr && v[0] == '1') || Common::Sound::Bypass();
 		}();
 		if (bypass) {
 			for (uint32_t o = 0; o < count; o++) {
@@ -1043,10 +1221,16 @@ static void acm_conv_run(const AcmConvJob& job) {
 				const AcmTailOut* tail_out = nullptr;
 				if (two) {
 					AcmTailFilter& tf = acm_tail_filter(reinterpret_cast<uintptr_t>(tap_base), b, tail_blocks);
+					for (uint32_t k = (kAcmTailFactor & ~7u) + check; k < tail_blocks; k += 8) {
+						if (k >= kAcmTailFactor) {
+							acm_block_tag_prefetch(reinterpret_cast<const float*>(tap_base + static_cast<size_t>(k) * filter_slot), b);
+						}
+					}
 					for (uint32_t k = kAcmTailFactor; k < tail_blocks; k++) {
 						if (tf.tag[k] == 0 || (k & 7u) == check) {
 							const uint64_t tag = acm_block_tag(reinterpret_cast<const float*>(tap_base + static_cast<size_t>(k) * filter_slot), b);
 							if (tf.tag[k] != tag) {
+								acm_ahead_settle(); // (it reads the states)
 								tf.tag[k]                                    = tag;
 								tf.state[(k - kAcmTailFactor) / kAcmTailFactor] = 0;
 							}
@@ -1057,6 +1241,9 @@ static void acm_conv_run(const AcmConvJob& job) {
 					tail_out = &acm_tail_output(reinterpret_cast<uintptr_t>(ring), reinterpret_cast<uintptr_t>(tap_base), *tail_in, tf, *big,
 					                            &work_re, &tail_re, &tail_im, &products);
 					used_blocks += products * kAcmTailFactor;
+					if (g_acm_ahead != 0 && tail_in->jobs % kAcmTailFactor == 0) { // the group ends with this job
+						g_acm_ahead_work.push_back({reinterpret_cast<uintptr_t>(ring), reinterpret_cast<uintptr_t>(tap_base), tail_blocks});
+					}
 				}
 				for (uint32_t k = 0; k < head; k++) {
 					const uint32_t at = (current + k) % blocks;
@@ -1092,7 +1279,6 @@ static void acm_conv_run(const AcmConvJob& job) {
 					const float* const rim = response.im.data();
 					float* const       sr  = sum_re.data();
 					float* const       si  = sum_im.data();
-#if defined(__AVX2__) && defined(__FMA__)
 					for (size_t idx = 0; idx < active.size(); idx++) {
 						const auto [poff, roff] = active[idx];
 						const float* const xr   = pre + poff;
@@ -1129,20 +1315,6 @@ static void acm_conv_run(const AcmConvJob& job) {
 						sr[b] += xr[b] * hr[b] - xi[b] * hi[b];
 						si[b] += xr[b] * hi[b] + xi[b] * hr[b];
 					}
-#else
-					std::memset(sr, 0, (b + 1) * sizeof(float));
-					std::memset(si, 0, (b + 1) * sizeof(float));
-					for (const auto& [poff, roff]: active) {
-						const float* __restrict xr = pre + poff;
-						const float* __restrict xi = pim + poff;
-						const float* __restrict hr = rre + roff;
-						const float* __restrict hi = rim + roff;
-						for (uint32_t bin = 0; bin <= b; bin++) {
-							sr[bin] = std::fma(xr[bin], hr[bin], std::fma(-xi[bin], hi[bin], sr[bin]));
-							si[bin] = std::fma(xr[bin], hi[bin], std::fma(xi[bin], hr[bin], si[bin]));
-						}
-					}
-#endif
 				}
 				const bool tail_loud = tail_out != nullptr && tail_out->loud;
 				if (!loud && !tail_loud) {
@@ -1196,6 +1368,12 @@ static void acm_conv_run(const AcmConvJob& job) {
 		             static_cast<unsigned long long>(g_acm_cache_entries), static_cast<double>(g_acm_cache_bytes) / 1048576.0,
 		             static_cast<unsigned long long>(g_acm_cache_dropped));
 		g_acm_conv_jobs = g_acm_conv_ns = g_acm_conv_max_ns = g_acm_conv_blocks = g_acm_conv_loud = 0;
+		if (g_acm_ahead != 0) {
+			std::fprintf(stderr, "[acm] ahead: %llu tails found made, %llu made by the title's thread, %llu waits for the thread, %llu differ\n",
+			             static_cast<unsigned long long>(g_acm_ahead_hits), static_cast<unsigned long long>(g_acm_ahead_late),
+			             static_cast<unsigned long long>(g_acm_ahead_settled), static_cast<unsigned long long>(g_acm_ahead_differ));
+			g_acm_ahead_hits = g_acm_ahead_late = g_acm_ahead_settled = g_acm_ahead_differ = 0;
+		}
 		g_acm_conv_report_ms = now_ms;
 	}
 }
@@ -1271,6 +1449,26 @@ static void acm_conv_record(void* in, uint32_t count, const void* const ir[], co
 	g_acm_pending.push_back(job);
 }
 
+// KYTY_ACM_BYPASS=2 (test): every convolution runs, then its outputs are silenced. With 1 (no convolution, silence), it tells
+// what the reverb's work costs the title from what the title does with an audible reverb.
+static void acm_conv_run_job(const AcmConvJob& job) {
+	acm_conv_run(job);
+	static const bool mute = [] {
+		const char* v = std::getenv("KYTY_ACM_BYPASS");
+		return v != nullptr && v[0] == '2';
+	}();
+	if (!mute) {
+		return;
+	}
+	for (const auto& output: job.output) {
+		for (uint32_t oc = 0; oc < output.channel_count; oc++) {
+			if (output.samples[oc] != nullptr) {
+				std::memset(output.samples[oc], 0, static_cast<size_t>(job.b) * sizeof(float));
+			}
+		}
+	}
+}
+
 // KYTY_ACM_ASYNC=1: a started batch's jobs run on a thread of their own, as the console's DSP runs them beside the title,
 // and AcmBatchWait waits for them (the title reads the outputs only after its wait). Off: they run when the batch starts.
 static bool acm_async() {
@@ -1287,11 +1485,18 @@ static std::condition_variable&                                 g_acm_async_cv  
 static std::condition_variable&                                 g_acm_async_done_cv = *new std::condition_variable;
 static std::deque<std::pair<uint32_t, std::vector<AcmConvJob>>>& g_acm_async_queue  = *new std::deque<std::pair<uint32_t, std::vector<AcmConvJob>>>;
 static uint32_t                                                g_acm_async_done = 0; // the last batch the thread finished
-static uint64_t g_acm_async_waits = 0, g_acm_async_blocked = 0, g_acm_async_blocked_ns = 0;
+static uint64_t g_acm_async_waits = 0, g_acm_async_blocked = 0, g_acm_async_blocked_ns = 0, g_acm_async_expired = 0;
 static void acm_async_start(uint32_t batch, std::vector<AcmConvJob>&& jobs) {
 	static const bool started = [] {
 		std::thread([] {
 			pthread_setname_np(pthread_self(), "kyty-acm");
+			// The console's DSP: real time as the audio decoders are, or the title's workers starve it (57 ms for
+			// a 40 us job measured on CPUs 0-11) and the title waits for its reverb.
+			// Real-time only with an explicit KYTY_AUDIO_RT=1 (#76; RunAsDevice alone is on unless =0, which would make the
+			// KYTY_ACM_ASYNC worker real-time for everyone who already has that switch set). New behaviour stays opt-in.
+			if (const char* rt = std::getenv("KYTY_AUDIO_RT"); rt != nullptr && std::strcmp(rt, "1") == 0) {
+				Common::Thread::RunAsDevice("KYTY_AUDIO_RT");
+			}
 			for (;;) {
 				std::pair<uint32_t, std::vector<AcmConvJob>> work;
 				{
@@ -1300,9 +1505,13 @@ static void acm_async_start(uint32_t batch, std::vector<AcmConvJob>&& jobs) {
 					work = std::move(g_acm_async_queue.front());
 					g_acm_async_queue.pop_front();
 				}
+				const auto t0 = Common::Sound::NowNs();
 				for (const auto& job: work.second) {
-					acm_conv_run(job);
+					acm_conv_run_job(job);
 				}
+				Common::Sound::g_other_conv_ns.fetch_add(Common::Sound::NowNs() - t0, std::memory_order_relaxed);
+				Common::Sound::g_conv_jobs.fetch_add(work.second.size(), std::memory_order_relaxed);
+				acm_ahead_start();
 				{
 					std::lock_guard lock(g_acm_async_mutex);
 					g_acm_async_done = work.first;
@@ -1321,25 +1530,33 @@ static void acm_async_start(uint32_t batch, std::vector<AcmConvJob>&& jobs) {
 }
 // Until the thread has finished `batch` and everything started before it (batch ids grow by one; at most 100 ms).
 static void acm_async_wait(uint32_t batch) {
-	const auto t0 = std::chrono::steady_clock::now();
+	const auto t0      = std::chrono::steady_clock::now();
+	const bool on_main = Common::Sound::OnMainThread();
 	bool       blocked = false;
 	{
 		std::unique_lock lock(g_acm_async_mutex);
 		const auto done = [&] { return static_cast<int32_t>(g_acm_async_done - batch) >= 0; };
 		if (!done()) {
 			blocked = true;
-			g_acm_async_done_cv.wait_for(lock, std::chrono::milliseconds(100), done);
+			if (!g_acm_async_done_cv.wait_for(lock, std::chrono::milliseconds(100), done)) {
+				g_acm_async_expired++;
+			}
 		}
 		g_acm_async_waits++;
+		if (blocked && on_main) {
+			Common::Sound::g_main_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                            std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+		}
 		if (blocked) {
 			g_acm_async_blocked++;
 			g_acm_async_blocked_ns += static_cast<uint64_t>(
 			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 		}
 		if (g_acm_async_waits % 20000 == 0) {
-			std::fprintf(stderr, "[acm] async: %llu waits, %llu blocked (%.1f us each)\n", static_cast<unsigned long long>(g_acm_async_waits),
+			std::fprintf(stderr, "[acm] async: %llu waits, %llu blocked (%.1f us each), %llu expired\n", static_cast<unsigned long long>(g_acm_async_waits),
 			             static_cast<unsigned long long>(g_acm_async_blocked),
-			             g_acm_async_blocked != 0 ? static_cast<double>(g_acm_async_blocked_ns) / 1000.0 / g_acm_async_blocked : 0.0);
+			             g_acm_async_blocked != 0 ? static_cast<double>(g_acm_async_blocked_ns) / 1000.0 / g_acm_async_blocked : 0.0,
+			             static_cast<unsigned long long>(g_acm_async_expired));
 		}
 	}
 }
@@ -1351,9 +1568,17 @@ static void acm_conv_flush() {
 		std::lock_guard lock(g_acm_pending_mutex);
 		jobs.swap(g_acm_pending);
 	}
-	for (const auto& job: jobs) {
-		acm_conv_run(job);
+	if (jobs.empty()) {
+		return;
 	}
+	const auto t0 = Common::Sound::NowNs();
+	for (const auto& job: jobs) {
+		acm_conv_run_job(job);
+	}
+	(Common::Sound::OnMainThread() ? Common::Sound::g_main_conv_ns : Common::Sound::g_other_conv_ns)
+	    .fetch_add(Common::Sound::NowNs() - t0, std::memory_order_relaxed);
+	Common::Sound::g_conv_jobs.fetch_add(jobs.size(), std::memory_order_relaxed);
+	acm_ahead_start();
 }
 
 int KYTY_SYSV_ABI AcmContextCreate(AcmContextId* context) {
@@ -1514,20 +1739,156 @@ int KYTY_SYSV_ABI AcmIfft(AcmBatchInfo* batch_info, int size, int count, int inp
 	return OK;
 }
 
-int KYTY_SYSV_ABI AcmPanner(AcmBatchInfo* batch_info, uint32_t in_count, const float* const in[],
-                            uint32_t biquad_count, uint32_t biquad_update_count, uint32_t out_count,
-                            const void* const parameter[], void* const state[],
-                            const float* const out_init[], float* const out[]) {
+// sceAcm_Panner: 256 samples of every source, each through a filter of its own (source mode 1) or none (mode 0), times a gain per output
+// that moves in a line from where the last job left it to the record's target, summed into the outputs.
+//   parameter record: u32 0; mode 1: b0 b1 b2 a1 a2; then the target gains, one an output
+//   state record:     mode 1: the filter's two values; then the gains reached, one an output; jobs of a batch share it
+// What is known and how: the interface from firmware 13.40's argument checks (AnyPS5, read in Project Ariel's notes); the records, the
+// filter's form and signs, the aliasing and the overwriting from the two titles that call it (PPSA07631's reverb of traced sound, whose own
+// CPU version has the same filters; both titles' bus mixer). Inferred: that the state is written back (consecutive blocks are given one
+// state) and the line's points, (i + 1) / 256 (those of the bus mixer's CPU version). Not known, so not computed: source mode 2, output mode
+// 1, a first word of 1. No console was measured.
+constexpr uint32_t kPannerSamples = 256;
+constexpr uint32_t kPannerLanes   = 8; // sources worked on together
+constexpr uint32_t kPannerOutputs = 36;
+
+// The filters ring out into silence: denormals are flushed while a job runs, and the title's own setting is put back.
+class PannerFloatMode {
+public:
+	PannerFloatMode() {
+		m_saved = _mm_getcsr();
+		_mm_setcsr(m_saved | 0x8040u); // FTZ, DAZ
+	}
+	~PannerFloatMode() {
+		_mm_setcsr(m_saved);
+	}
+	PannerFloatMode(const PannerFloatMode&)            = delete;
+	PannerFloatMode& operator=(const PannerFloatMode&) = delete;
+
+private:
+	[[maybe_unused]] unsigned m_saved = 0;
+};
+
+static void acm_panner_run(uint32_t source_count, const float* const sources[], bool filtered, uint32_t channel_count, const void* const parameters[],
+                           void* const states[], const float* const inputs[], float* const outputs[]) {
+	using Lanes = std::array<float, kPannerLanes>;
+	const PannerFloatMode mode;
+	// An output may be the memory of a source (PPSA07631): nothing is written before every source has been read.
+	alignas(32) static thread_local std::array<std::array<float, kPannerSamples>, kPannerOutputs> sum;
+	alignas(32) std::array<Lanes, kPannerSamples>                                               block;
+	for (uint32_t c = 0; c < channel_count; c++) {
+		if (inputs != nullptr && inputs[c] != nullptr) { // what the outputs start from (by the argument's place; no title passes it)
+			std::copy_n(inputs[c], kPannerSamples, sum[c].begin());
+		} else {
+			sum[c].fill(0.0f);
+		}
+	}
+	const uint32_t target_at = filtered ? 6 : 1, reached_at = filtered ? 2 : 0; // in floats
+	for (uint32_t first = 0; first < source_count; first += kPannerLanes) {
+		const uint32_t lanes = std::min(kPannerLanes, source_count - first);
+		if (lanes < kPannerLanes) {
+			block = {};
+		}
+		for (uint32_t l = 0; l < lanes; l++) {
+			const float* in = sources[first + l];
+			for (uint32_t i = 0; i < kPannerSamples; i++) {
+				block[i][l] = in[i];
+			}
+		}
+		if (filtered) {
+			alignas(32) Lanes b0 {}, b1 {}, b2 {}, a1 {}, a2 {}, z1 {}, z2 {};
+			for (uint32_t l = 0; l < lanes; l++) {
+				const auto* p = static_cast<const float*>(parameters[first + l]);
+				const auto* z = static_cast<const float*>(states[first + l]);
+				b0[l] = p[1], b1[l] = p[2], b2[l] = p[3], a1[l] = p[4], a2[l] = p[5], z1[l] = z[0], z2[l] = z[1];
+			}
+			for (auto& x: block) {
+				for (uint32_t l = 0; l < kPannerLanes; l++) {
+					const float y = b0[l] * x[l] + z1[l];
+					z1[l]         = b1[l] * x[l] - a1[l] * y + z2[l];
+					z2[l]         = b2[l] * x[l] - a2[l] * y;
+					x[l]          = y;
+				}
+			}
+			for (uint32_t l = 0; l < lanes; l++) {
+				auto* z = static_cast<float*>(states[first + l]);
+				z[0] = z1[l], z[1] = z2[l];
+			}
+		}
+		for (uint32_t c = 0; c < channel_count; c++) {
+			alignas(32) Lanes from {}, step {};
+			for (uint32_t l = 0; l < lanes; l++) {
+				auto*       reached = static_cast<float*>(states[first + l]) + reached_at + c;
+				const float target  = static_cast<const float*>(parameters[first + l])[target_at + c];
+				from[l]             = *reached;
+				step[l]             = (target - *reached) / static_cast<float>(kPannerSamples);
+				*reached            = target;
+			}
+			for (uint32_t i = 0; i < kPannerSamples; i++) {
+				const float at = static_cast<float>(i + 1);
+				float       v  = 0.0f;
+				for (uint32_t l = 0; l < kPannerLanes; l++) {
+					v += block[i][l] * (from[l] + at * step[l]);
+				}
+				sum[c][i] += v;
+			}
+		}
+	}
+	for (uint32_t c = 0; c < channel_count; c++) {
+		std::copy_n(sum[c].begin(), kPannerSamples, outputs[c]);
+	}
+}
+
+static bool acm_panner_sound(uint32_t count, const float* const buffers[]) {
+	for (uint32_t n = 0; n < count; n++) {
+		if (std::any_of(buffers[n], buffers[n] + kPannerSamples, [](float v) { return v != 0.0f; })) {
+			return true;
+		}
+	}
+	return false;
+}
+
+int KYTY_SYSV_ABI AcmPanner(AcmBatchInfo* batch_info, uint32_t source_count, const float* const sources[],
+                            uint32_t source_mode, uint32_t output_mode, uint32_t channel_count,
+                            const void* const parameters[], void* const matrices[],
+                            const float* const inputs[], float* const outputs[]) {
 	PRINT_NAME();
-	(void)in_count;
-	(void)in;
-	(void)biquad_count;
-	(void)biquad_update_count;
-	(void)out_count;
-	(void)parameter;
-	(void)state;
-	(void)out_init;
-	(void)out;
+	// KYTY_ACM_PANNER=0: the outputs are left as they are, as before 2026-12-25.
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_ACM_PANNER");
+		return v == nullptr || v[0] != '0';
+	}();
+	const auto all = [](uint32_t count, const auto* list) {
+		return acm_pointer(list) && std::all_of(list, list + count, [](const void* p) { return acm_pointer(p); });
+	};
+	const bool valid = source_count != 0 && source_count <= 0xffff && channel_count != 0 && channel_count <= kPannerOutputs &&
+	                   all(source_count, sources) && all(source_count, parameters) && all(source_count, matrices) && all(channel_count, outputs);
+	bool       known = valid && source_mode <= 1 && output_mode == 0;
+	for (uint32_t n = 0; known && n < source_count; n++) {
+		known = *static_cast<const uint32_t*>(parameters[n]) == 0;
+	}
+
+	// live.log: the 1st, 10th, 100th ... call of each kind, with whether there is sound in it.
+	static std::array<std::atomic<uint64_t>, 16> calls {};
+	const size_t   kind = std::min(source_mode, 3u) * 4u + (output_mode != 0 ? 2u : 0u) + (inputs != nullptr ? 1u : 0u);
+	const uint64_t call = calls[kind].fetch_add(1, std::memory_order_relaxed) + 1;
+	uint64_t       step = 1;
+	while (step < call) {
+		step *= 10;
+	}
+	if (step == call) {
+		char line[256];
+		std::snprintf(line, sizeof(line), "[acm] sceAcm_Panner, source mode %u, output mode %u%s, call %llu: %u sources (%s) into %u outputs (%s before): %s",
+		              source_mode, output_mode, inputs != nullptr ? ", with inputs" : "", static_cast<unsigned long long>(call), source_count,
+		              !valid ? "?" : acm_panner_sound(source_count, sources) ? "sound" : "silent", channel_count,
+		              !valid ? "?" : acm_panner_sound(channel_count, outputs) ? "sound" : "silent",
+		              !on ? "left out (KYTY_ACM_PANNER=0)" : known ? "mixed" : "not computed, a form that is not known");
+		Common::Live::Stat(line);
+	}
+	// At the call, as AcmFft: the title has written every record by then, and reads the outputs only after its wait.
+	if (on && known) {
+		acm_panner_run(source_count, sources, source_mode == 1, channel_count, parameters, matrices, inputs, outputs);
+	}
 	acm_advance_batch(batch_info, 512);
 	return OK;
 }

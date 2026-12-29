@@ -8,6 +8,8 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 
 namespace Semaphore = Libs::LibKernel::Semaphore;
@@ -27,7 +29,7 @@ void Check(bool value, const char* text) {
 }
 
 Semaphore::KernelSema Make(int init, int max, uint32_t attr = kFifo) {
-	Semaphore::KernelSema sem = nullptr;
+	Semaphore::KernelSema sem = Semaphore::KERNEL_SEMA_INVALID;
 	Check(Semaphore::KernelCreateSema(&sem, "test", attr, init, max, nullptr) == OK, "create a semaphore");
 	return sem;
 }
@@ -116,6 +118,88 @@ void TestCancelAndDelete() {
 	Check(deleted.load() == 3, "delete releases every waiter");
 }
 
+// One Signal gives forty counts to forty waiters, round after round: more releases than a list of wakes holds in place
+// (WakeWaiters; with KYTY_SYNC_FASTPATH=1 WakeWaitersFast, from SignalFast and WaitFast).
+void TestOneSignalReleasesMany() {
+	constexpr int            waiters = 40, rounds = 200;
+	auto                     go = Make(0, waiters), done = Make(0, 1);
+	std::atomic<int>         left {0};
+	std::vector<std::thread> threads;
+	for (int i = 0; i < waiters; i++) {
+		threads.emplace_back([&] {
+			for (int r = 0; r < rounds; r++) {
+				Check(Semaphore::KernelWaitSema(go, 1, nullptr) == OK, "gang wait");
+				if (left.fetch_sub(1) == 1) {
+					Check(Semaphore::KernelSignalSema(done, 1) == OK, "done signal");
+				}
+			}
+		});
+	}
+	for (int r = 0; r < rounds; r++) {
+		left = waiters;
+		Check(Semaphore::KernelSignalSema(go, waiters) == OK, "one signal of forty");
+		uint32_t micros = 5'000'000;
+		Check(Semaphore::KernelWaitSema(done, 1, &micros) == OK, "every waiter is released");
+	}
+	for (auto& t: threads) {
+		t.join();
+	}
+	Semaphore::KernelDeleteSema(go);
+	Semaphore::KernelDeleteSema(done);
+}
+
+// A Cancel, then a Delete, each releases forty waiters at once (ReleaseAll).
+void TestCancelAndDeleteReleaseMany() {
+	constexpr int            waiters = 40;
+	auto                     sem     = Make(0, 10);
+	std::atomic<int>         canceled {0};
+	std::atomic<int>         started {0};
+	std::vector<std::thread> threads;
+	for (int i = 0; i < waiters; i++) {
+		threads.emplace_back([&] {
+			started++;
+			if (Semaphore::KernelWaitSema(sem, 1, nullptr) == KERNEL_ERROR_ECANCELED) {
+				canceled++;
+			}
+		});
+	}
+	while (started.load() < waiters) {
+		std::this_thread::yield();
+	}
+	Settle();
+	Settle();
+	Settle();
+	int waiting = 0;
+	Check(Semaphore::KernelCancelSema(sem, 0, &waiting) == OK && waiting == waiters, "cancel counts forty waiters");
+	for (auto& t: threads) {
+		t.join();
+	}
+	threads.clear();
+	Check(canceled.load() == waiters, "cancel releases forty waiters");
+
+	std::atomic<int> deleted {0};
+	started = 0;
+	for (int i = 0; i < waiters; i++) {
+		threads.emplace_back([&] {
+			started++;
+			if (Semaphore::KernelWaitSema(sem, 1, nullptr) == KERNEL_ERROR_EACCES) {
+				deleted++;
+			}
+		});
+	}
+	while (started.load() < waiters) {
+		std::this_thread::yield();
+	}
+	Settle();
+	Settle();
+	Settle();
+	Semaphore::KernelDeleteSema(sem);
+	for (auto& t: threads) {
+		t.join();
+	}
+	Check(deleted.load() == waiters, "delete releases forty waiters");
+}
+
 // Two threads pass a token back and forth 20,000 times on two semaphores: no hand-off is lost or waits out a poll slice.
 void TestPingPong() {
 	auto          a      = Make(0, 1);
@@ -180,15 +264,43 @@ void TestNoCountLostOrDoubled(uint32_t attr) {
 	Semaphore::KernelDeleteSema(sem);
 }
 
+// The shared bit (0x100) is taken: with the order bit next to it the waiters are still served in that order. Other
+// unknown bits are still refused.
+void TestSharedAttribute() {
+	using Libs::LibKernel::KERNEL_ERROR_EINVAL;
+	for (uint32_t attr: {0x100u, 0x101u, 0x102u}) {
+		auto sem = Make(1, 2, attr);
+		Check(Semaphore::KernelPollSema(sem, 1) == OK, "a shared semaphore holds its count");
+		Check(Semaphore::KernelDeleteSema(sem) == OK, "delete a shared semaphore");
+	}
+	for (uint32_t attr: {3u, 0x103u, 0x200u}) {
+		Semaphore::KernelSema sem = Semaphore::KERNEL_SEMA_INVALID;
+		Check(Semaphore::KernelCreateSema(&sem, "odd", attr, 0, 1, nullptr) == KERNEL_ERROR_EINVAL, "refuse an unknown attribute");
+	}
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+	alarm(60); // a lost wake ends the test, not the build's patience
+	TestSharedAttribute();
 	TestNeedCount();
 	TestTimeouts();
 	TestCancelAndDelete();
+	TestOneSignalReleasesMany();
+	TestCancelAndDeleteReleaseMany();
 	TestPingPong();
 	TestNoCountLostOrDoubled(kFifo);
 	TestNoCountLostOrDoubled(kPriority);
+	// Once more with the released waiters woken after the semaphore's lock (the switch is read at its first use).
+	if (argc > 0 && std::getenv("KYTY_WAIT_WAKE_AFTER_LOCK") == nullptr) {
+		std::printf("SemaphoreTests: passed, again with KYTY_WAIT_WAKE_AFTER_LOCK=1\n");
+		std::fflush(stdout);
+		setenv("KYTY_WAIT_WAKE_AFTER_LOCK", "1", 1);
+		execv("/proc/self/exe", argv);
+		std::perror("execv");
+		return 1;
+	}
 	std::printf("SemaphoreTests: all passed\n");
 	return 0;
 }

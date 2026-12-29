@@ -997,6 +997,22 @@ public:
 		FillCommon(id, &out->type, &out->duration, nullptr, &out->details);
 		return 0;
 	}
+	// A looping player's frames carry time stamps that keep counting across the loop (stream time + the loop's offset,
+	// the clock AvPlayerCurrentTime already reports) instead of starting again at 0. A title that turns the player's
+	// timing off (AvPlayerSetAvSyncMode 1) paces itself by these stamps: Silent Hill: The Short Message took frames
+	// without end at its menu video's loop (2,000 a second, each mapping memory) until its memory ran out.
+	// KYTY_AVPLAYER_LOOP_TIMESTAMPS=0: stream time as before. Before a video's first loop both are the same.
+	static bool LoopTimestampsOn() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_AVPLAYER_LOOP_TIMESTAMPS");
+			const bool  r = v == nullptr || v[0] != '0';
+			if (!r) {
+				::printf("AvPlayer: frame time stamps start again at 0 after a loop (KYTY_AVPLAYER_LOOP_TIMESTAMPS=0)\n");
+			}
+			return r;
+		}();
+		return on;
+	}
 	bool Video(AvPlayerFrameInfoEx* out) {
 		if (out == nullptr) {
 			return false;
@@ -1024,6 +1040,9 @@ public:
 		}
 		current_video = std::move(*frame);
 		*out          = current_video->info;
+		if (LoopTimestampsOn()) {
+			out->time_stamp += current_video->timestamp_offset;
+		}
 		if (Video::StatsOn()) {
 			const bool timed = !deliver_seek_frame && sync_mode == 0;
 			const auto due   = current_video->info.time_stamp + current_video->timestamp_offset;
@@ -1054,7 +1073,7 @@ public:
 		current_audio = std::move(*frame);
 		std::memset(out, 0, sizeof(*out));
 		out->data                        = current_audio->info.data;
-		out->time_stamp                  = current_audio->info.time_stamp;
+		out->time_stamp                  = current_audio->info.time_stamp + (LoopTimestampsOn() ? current_audio->timestamp_offset : 0);
 		out->details.audio.channel_count = current_audio->info.details.audio.channel_count;
 		out->details.audio.sample_rate   = current_audio->info.details.audio.sample_rate;
 		out->details.audio.size          = current_audio->info.details.audio.size;
@@ -1712,13 +1731,15 @@ private:
 		}
 		AVFrame* nv12 = src;
 		AVFrame* tmp  = nullptr; // the old path's per-frame NV12 frame, freed below
-		// Default: yuv420p, and yuvj420p of a full-range stream, go straight into the guest buffer; other formats go
+		// Default: yuv420p, yuv420p10, and yuvj420p of a full-range stream, go straight into the guest buffer; other formats go
 		// through sws_scale into one NV12 frame kept for the stream. KYTY_AVPLAYER_CONVERT=sws: a new NV12 frame for every
 		// decoded frame, as before (avPlayerVideo.h).
 		const bool keep_frame = Video::ConvertDirect();
 		// What the guest is told (FillVideoEx): full range when the stream says so.
 		const bool full_range = s->codecpar->color_range == AVCOL_RANGE_JPEG;
-		const bool direct     = keep_frame && (src->format == AV_PIX_FMT_YUV420P ||
+		// (10 bits, and no change of range: sws_scale's bytes without sws_scale)
+		const bool ten_bit    = src->format == AV_PIX_FMT_YUV420P10 && (src->color_range == AVCOL_RANGE_JPEG) == full_range;
+		const bool direct     = keep_frame && (src->format == AV_PIX_FMT_YUV420P || ten_bit ||
 		                                      (src->format == AV_PIX_FMT_YUVJ420P && full_range));
 		if (!direct && src->format != AV_PIX_FMT_NV12) {
 			AVFrame* out = nullptr;
@@ -1785,14 +1806,16 @@ private:
 		auto*         c        = dst + pitch * h;
 		const uint8_t luma_pad = s->codecpar->color_range == AVCOL_RANGE_JPEG ? 0 : 16;
 		if (direct) {
-			const int chroma_width = (src->width + 1) / 2;
+			const int sample_bytes = ten_bit ? 2 : 1;
+			const int chroma_width = (src->width + 1) / 2 * sample_bytes;
 			if (src->data[0] == nullptr || src->data[1] == nullptr || src->data[2] == nullptr ||
-			    src->linesize[0] < src->width || src->linesize[1] < chroma_width || src->linesize[2] < chroma_width) {
+			    src->linesize[0] < src->width * sample_bytes || src->linesize[1] < chroma_width || src->linesize[2] < chroma_width) {
 				return false;
 			}
 			// Padding as below: PPSA02433 samples the padded columns.
-			Video::Yuv420pToNv12(src->data[0], src->linesize[0], src->data[1], src->linesize[1], src->data[2],
-			                     src->linesize[2], src->width, src->height, dst, pitch, h, luma_pad);
+			const auto convert = ten_bit ? Video::Yuv420p10ToNv12 : Video::Yuv420pToNv12;
+			convert(src->data[0], src->linesize[0], src->data[1], src->linesize[1], src->data[2], src->linesize[2], src->width, src->height,
+			        dst, pitch, h, luma_pad);
 		} else {
 			if (nv12->data[0] == nullptr || nv12->data[1] == nullptr ||
 			    nv12->linesize[0] < src->width || nv12->linesize[1] < src->width) {

@@ -39,7 +39,7 @@ static bool TransientUnmapRetryOn() noexcept {
 // MAP_FIXED over an existing mapping (unmapped, then mapped again), and, on Windows, the parts of a
 // file view that stay mapped when part of it is unmapped (Windows splits a view only by unmapping
 // all of it). On the console these replacements are atomic, so guest threads keep using the
-// memory: GTA V's streamer decompresses into buffers whose 64 KiB pages are mapped again or
+// memory: PPSA04264's streamer decompresses into buffers whose 64 KiB pages are mapped again or
 // neighbour an unmap. A fault inside such a range waits until the mapping is back and is retried
 // instead of being reported as an access violation.
 struct TransientUnmapWindow {
@@ -197,8 +197,8 @@ public:
 		}
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if KYTY_GEM_BACKING_SUPPORTED
-		// Opt-in (Linux only, default off): back guest memory with amdgpu GEM buffers so every
-		// mapping is GPU-mappable later at the same virtual address. Falls back to the memfd below.
+		// The title's memory in amdgpu GEM buffers, so that every mapping is GPU-mappable at the same virtual address.
+		// The memfd below is for programs that ask for no GPU (the tests).
 		if (const char* opt = getenv("KYTY_NATIVE_GPU_GEM");
 		    opt != nullptr && opt[0] != '\0' && opt[0] != '0') {
 			m_gem = Libs::Graphics::NativeGpu::GemBacking::Create(m_size);
@@ -211,9 +211,7 @@ public:
 				                       {kExtendedMemoryBase, kExtendedMemorySize}}});
 				return;
 			}
-			LOGF_COLOR(Log::Color::Red,
-			           "\t direct-memory backing: GEM backing requested but unavailable, "
-			           "falling back to memfd\n");
+			Libs::Graphics::NativeGpu::EndNativeStart("the game's memory could not be made as GPU buffers");
 		}
 #endif
 #if defined(__APPLE__)

@@ -2,6 +2,7 @@
 #include "graphics/shader/shader.h" // ShaderRegister, passed by value to wrapped exports
 #include "libs/agc.h"
 #include "libs/agcDiff.h"
+#include "libs/agcWords.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
@@ -25,8 +26,37 @@ namespace Gen5 = Graphics::Gen5;
 		LIB_FUNC(n, f);                                                                            \
 	}
 
+// KYTY_AGC_WORDS=1: libs/agcWords.cpp's builders (superkeka's 77c6e3d54). KYTY_AGC_REFERENCE does not wrap them.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define AGC_WORDS_FUNC(n, f) LIB_FUNC(n, f)
+
+// Exports libs/agcWords.cpp has no copy of: libs/agc.cpp's in either mode.
+static void InitAgcShared(Loader::SymbolDatabase* s) {
+	AGC_FUNC("k0E7vkgqAuE", Gen5::AgcUpdateInterpolantMapping);     // sceAgcUpdateInterpolantMapping_0100
+	AGC_FUNC("vieBRwlh1Lw", Gen5::AgcUpdateInterpolantMapping2);    // sceAgcUpdateInterpolantMapping_10000
+	AGC_FUNC("pdEV7bI6COI", Gen5::AgcCreateInterpolantMappingFlat); // sceAgcCreateInterpolantMapping
+	AGC_FUNC("SbuY2jN+axQ", Gen5::AgcUpdateInterpolantMappingFlat); // sceAgcUpdateInterpolantMapping
+	AGC_FUNC("MqAdbRMdNz4", Gen5::AgcLinkShaders);
+	AGC_FUNC("vHX9guneRBY", Gen5::AgcCbMemSemaphore);
+	AGC_FUNC("AAeX-U5-P3M", Gen5::AgcGetDefaultCxStateFlat);
+}
+
+static void InitAgcWords(Loader::SymbolDatabase* s) {
+	namespace GenW = Graphics::AgcWords::Gen5;
+	if (Gen5::AgcDiff::Requested()) {
+		std::fprintf(stderr, "agc: KYTY_AGC_REFERENCE is not available with KYTY_AGC_WORDS=1: the builders run unwrapped\n");
+	}
+#include "libs/libAgcWordsFuncs.inc"
+}
+
 LIB_DEFINE(InitAgcDriver_1) {
 	PRINT_NAME_ENABLE(true);
+
+	InitAgcShared(s);
+	if (Graphics::AgcWords::On()) {
+		InitAgcWords(s);
+		return;
+	}
 
 	AGC_FUNC("23LRUSvYu1M", Gen5::AgcInit);
 	AGC_FUNC("2JtWUUiYBXs", Gen5::AgcGetRegisterDefaults2);
@@ -54,7 +84,12 @@ LIB_DEFINE(InitAgcDriver_1) {
 	AGC_FUNC("2BS4EtAaF28", Gen5::AgcJumpPatchSetTarget);
 	AGC_FUNC("h9z6+0hEydk", Gen5::AgcSuspendPoint);
 	AGC_FUNC("qj7QZpgr9Uw", Gen5::AgcDcbContextStateOp);
+	AGC_FUNC("HabmgqPwPw0", Gen5::AgcDcbContextStateOpNoSave); // sceAgcDcbContextStateOp, qj7QZpgr9Uw the _0100 one
 	AGC_FUNC("H6vHS5cidSA", Gen5::AgcDcbContextStateOpGetSize);
+	AGC_FUNC("PxEFhy0d5v8", Gen5::AgcDcbClearState);
+	AGC_FUNC("73ZZdojLIgs", Gen5::AgcDcbSetCfRegisterDirect);
+	AGC_FUNC("FneFypEDRgY", Gen5::AgcDcbSetWorkloadStreamInactive);
+	AGC_FUNC("FcgdDM3MB+k", Gen5::AgcAcbSetWorkloadStreamInactive);
 	AGC_FUNC("BfBDZGbti7A", Gen5::AgcGetIsTrinityMode);
 	AGC_FUNC("dbOlWdppb4o", Gen5::AgcCreateInterpolantMapping2);
 

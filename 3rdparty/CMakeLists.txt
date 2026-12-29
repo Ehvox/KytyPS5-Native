@@ -1,7 +1,5 @@
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-add_subdirectory(cpuinfo)
-
 include(FetchContent)
 
 # The Bluetooth DualSense transports speaker audio as fixed-size Opus packets.
@@ -9,13 +7,6 @@ set(kyty_build_testing_saved "${BUILD_TESTING}")
 set(BUILD_TESTING OFF)
 set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
-if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
-	# Opus assumes MSVC accepts SSE4.1 intrinsics without per-file flags, but
-	# clang-cl rejects them in its baseline x64 files. Its AVX2 dispatch also
-	# depends on the SSE4.1 declarations, so retain the x64 SSE2 baseline only.
-	set(OPUS_X86_MAY_HAVE_SSE4_1 OFF CACHE BOOL "" FORCE)
-	set(OPUS_X86_MAY_HAVE_AVX2 OFF CACHE BOOL "" FORCE)
-endif()
 FetchContent_Declare(opus
 	GIT_REPOSITORY https://github.com/xiph/opus.git
 	GIT_TAG ddbe48383984d56acd9e1ab6a090c54ca6b735a6
@@ -34,9 +25,7 @@ FetchContent_Declare(openxr
 	GIT_SHALLOW FALSE)
 FetchContent_MakeAvailable(openxr)
 # The loader uses exceptions internally.
-if(NOT KYTY_CLANG_CL)
-	target_compile_options(openxr_loader PRIVATE -fexceptions)
-endif()
+target_compile_options(openxr_loader PRIVATE -fexceptions)
 install(FILES "${openxr_SOURCE_DIR}/LICENSE" DESTINATION "licenses/openxr")
 
 # Noto Sans v2.015 (SIL Open Font License 1.1) is libFont's fallback font.
@@ -108,7 +97,9 @@ option(KYTY_ZARCHIVE_LZ4 "Read KYL4 (LZ4) ZArchives" ON)
 set(kyty_zarchive_kyl4_patch "")
 if(KYTY_ZARCHIVE_LZ4)
 	set(kyty_zarchive_kyl4_patch COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
-		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-kyl4.patch")
+		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-kyl4.patch"
+		# KYTY_ZAR_ONE_READ: a request with cut blocks at its ends is one read (it goes on top of the LZ4 patch)
+		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-one-read.patch")
 	# Only lib/lz4.c and lib/lz4hc.c are built (kyty_lz4 below), not lz4's own CMake project or its command-line tool.
 	FetchContent_Declare(
 		lz4
@@ -119,14 +110,27 @@ if(KYTY_ZARCHIVE_LZ4)
 	)
 	FetchContent_MakeAvailable(lz4)
 endif()
+# The patch step runs again only when its command changes, not when a patch does: the command names what is in them, and a changed patch
+# configures again.
+set(kyty_zarchive_patches "")
+foreach(kyty_patch zarchive-reader zarchive-kyl4 zarchive-one-read)
+	set(kyty_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/${kyty_patch}.patch")
+	file(SHA256 "${kyty_patch}" kyty_patch_hash)
+	string(SUBSTRING "${kyty_patch_hash}" 0 12 kyty_patch_hash)
+	string(APPEND kyty_zarchive_patches " ${kyty_patch_hash}")
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${kyty_patch}")
+endforeach()
 FetchContent_Declare(
 	zarchive_source
 	GIT_REPOSITORY https://github.com/Exzap/ZArchive.git
 	GIT_TAG d2c717730092c7bf8cbb033b12fd4001b7c4d932
 	GIT_SHALLOW FALSE
-	PATCH_COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
+	# From a clean tree: the source of an earlier build has the old patches in.
+	PATCH_COMMAND "${GIT_EXECUTABLE}" checkout --quiet -- .
+		COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
 		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-reader.patch"
 		${kyty_zarchive_kyl4_patch}
+		COMMAND "${CMAKE_COMMAND}" -E echo "ZArchive patches:${kyty_zarchive_patches}"
 	SOURCE_SUBDIR kyty-library-only
 )
 FetchContent_MakeAvailable(zstd zarchive_source)
@@ -140,11 +144,7 @@ endforeach()
 if(KYTY_ZARCHIVE_LZ4)
 	add_library(kyty_lz4 STATIC "${lz4_SOURCE_DIR}/lib/lz4.c" "${lz4_SOURCE_DIR}/lib/lz4hc.c")
 	target_include_directories(kyty_lz4 SYSTEM PUBLIC "${lz4_SOURCE_DIR}/lib")
-	if(MSVC)
-		target_compile_options(kyty_lz4 PRIVATE /W0)
-	else()
-		target_compile_options(kyty_lz4 PRIVATE -w)
-	endif()
+	target_compile_options(kyty_lz4 PRIVATE -w)
 endif()
 
 add_library(zarchive STATIC
@@ -158,17 +158,14 @@ target_include_directories(zarchive PRIVATE "${zstd_SOURCE_DIR}/lib")
 target_link_libraries(zarchive PRIVATE libzstd_static)
 if(KYTY_ZARCHIVE_LZ4)
 	target_link_libraries(zarchive PRIVATE kyty_lz4)
+	target_compile_definitions(zarchive PUBLIC KYTY_ZARCHIVE_ONE_READ=1) # zarchive-one-read.patch is in
 endif()
 target_compile_features(zarchive PRIVATE cxx_std_20)
-if(MSVC)
-	target_compile_options(zarchive PRIVATE /W0)
-else()
-	target_compile_options(zarchive PRIVATE -w)
-endif()
+target_compile_options(zarchive PRIVATE -w)
 
 # kyl4conv (tools/kyl4conv) turns a zstd .zar into KYL4 with the zstd, LZ4 and SHA-256 code the emulator itself
-# has, and ships next to it; kyl4-ztest reads files from two archives through the reader and compares them. Both
-# are built with the emulator.
+# has, and ships next to it; kyl4-ztest reads files from two archives through the reader and compares them;
+# kyl4pack writes KYL4 from a tar stream. All three are built with the emulator.
 if(KYTY_ZARCHIVE_LZ4 AND UNIX)
 	find_package(Threads REQUIRED)
 	add_executable(kyl4conv "${CMAKE_SOURCE_DIR}/tools/kyl4conv/kyl4conv.cpp")
@@ -178,15 +175,16 @@ if(KYTY_ZARCHIVE_LZ4 AND UNIX)
 	add_executable(kyl4-ztest "${CMAKE_SOURCE_DIR}/tools/kyl4conv/ztest.cpp")
 	target_link_libraries(kyl4-ztest PRIVATE zarchive)
 	target_compile_features(kyl4-ztest PRIVATE cxx_std_20)
-	install(TARGETS kyl4conv DESTINATION .)
-	cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL add_dependencies kyty_emulator kyl4conv kyl4-ztest)
+	# kyl4pack writes a KYL4 archive from a tar stream in one pass (pipe in, pipe out); see tools/kyl4conv/README.md.
+	add_executable(kyl4pack "${CMAKE_SOURCE_DIR}/tools/kyl4conv/kyl4pack.cpp")
+	target_include_directories(kyl4pack PRIVATE "${zarchive_source_SOURCE_DIR}/src")
+	target_link_libraries(kyl4pack PRIVATE zarchive kyty_lz4 Threads::Threads)
+	target_compile_features(kyl4pack PRIVATE cxx_std_20)
+	install(TARGETS kyl4conv kyl4pack DESTINATION .)
+	cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL add_dependencies kyty_emulator kyl4conv kyl4-ztest kyl4pack)
 endif()
 
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-if(APPLE)
-	# SDL's built-in iconv fallback does not support CP932.
-	set(SDL_SYSTEM_ICONV ON CACHE BOOL "Use system iconv for CP932 conversion" FORCE)
-endif()
 add_subdirectory(SDL3)
 
 add_library(Vulkan-Headers INTERFACE)
@@ -208,21 +206,7 @@ target_include_directories(imgui PUBLIC
 )
 target_compile_definitions(imgui PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
 target_link_libraries(imgui PUBLIC Vulkan::Headers)
-if(MSVC)
-	target_compile_options(imgui PRIVATE /W0)
-else()
-	target_compile_options(imgui PRIVATE -w)
-endif()
-
-set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
-set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
-set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
-set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
-set(SPIRV-Headers_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Headers" CACHE PATH "" FORCE)
-add_subdirectory(SPIRV-Tools)
-
-add_library(spirv-tools ALIAS SPIRV-Tools-static)
-add_library(spirv-tools-opt ALIAS SPIRV-Tools-opt)
+target_compile_options(imgui PRIVATE -w)
 
 add_subdirectory(xxHash/build/cmake)
 
@@ -244,37 +228,34 @@ set(SPDLOG_BUILD_WARNINGS OFF CACHE BOOL "" FORCE)
 set(SPDLOG_INSTALL OFF CACHE BOOL "" FORCE)
 set(SPDLOG_FMT_EXTERNAL ON CACHE BOOL "" FORCE)
 set(SPDLOG_NO_EXCEPTIONS ON CACHE BOOL "" FORCE)
-if(WIN32)
-	set(SPDLOG_WCHAR_FILENAMES ON CACHE BOOL "" FORCE)
-endif()
 add_subdirectory(spdlog EXCLUDE_FROM_ALL)
 
 if (NOT TARGET FFmpeg::ffmpeg)
-	# On macOS the target arch is driven by CMAKE_OSX_ARCHITECTURES, not the host
-	# CMAKE_SYSTEM_PROCESSOR (which reports arm64 even for an x86_64/Rosetta build).
-	if(APPLE AND CMAKE_OSX_ARCHITECTURES)
-		if(CMAKE_OSX_ARCHITECTURES MATCHES "^(x86_64)$")
-			set(ARCHITECTURE x86_64)
-		elseif(CMAKE_OSX_ARCHITECTURES MATCHES "^(arm64)$")
-			set(ARCHITECTURE arm64)
-		else()
-			set(ARCHITECTURE x86_64 arm64) # universal
-		endif()
-	elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-		set(ARCHITECTURE arm64)
-	else()
-		set(ARCHITECTURE x86_64)
-	endif()
+	set(ARCHITECTURE x86_64)
 	add_subdirectory(ffmpeg-core)
 	add_library(FFmpeg::ffmpeg ALIAS ffmpeg)
 endif()
 
-file(GLOB LIBATRAC9_SOURCES LibAtrac9/C/src/*.c)
-add_library(LibAtrac9 STATIC ${LIBATRAC9_SOURCES})
-target_include_directories(LibAtrac9 PUBLIC LibAtrac9/C/src)
-if(MSVC)
-	target_compile_options(LibAtrac9 PRIVATE /W0)
+# LibAtrac9 is built from a copy with patches/libatrac9-bounds.patch: the submodule is another project's repository and
+# stays as it is. The ceiling keeps git from taking the copy for a part of this repository and skipping the patch.
+set(kyty_atrac9_dir "${CMAKE_CURRENT_BINARY_DIR}/libatrac9-patched")
+set(kyty_atrac9_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/libatrac9-bounds.patch")
+file(GLOB kyty_atrac9_files CONFIGURE_DEPENDS LibAtrac9/C/src/*.c LibAtrac9/C/src/*.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${kyty_atrac9_patch}" ${kyty_atrac9_files})
+file(REMOVE_RECURSE "${kyty_atrac9_dir}")
+file(COPY ${kyty_atrac9_files} DESTINATION "${kyty_atrac9_dir}")
+execute_process(
+	COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+		"${GIT_EXECUTABLE}" apply --ignore-whitespace --verbose "${kyty_atrac9_patch}"
+	WORKING_DIRECTORY "${kyty_atrac9_dir}"
+	RESULT_VARIABLE kyty_atrac9_result
+	ERROR_VARIABLE kyty_atrac9_output)
+if(NOT kyty_atrac9_result EQUAL 0 OR NOT kyty_atrac9_output MATCHES "Applied patch unpack.c cleanly")
+	message(FATAL_ERROR "LibAtrac9: ${kyty_atrac9_patch} was not applied: ${kyty_atrac9_output}")
 endif()
+file(GLOB LIBATRAC9_SOURCES "${kyty_atrac9_dir}/*.c")
+add_library(LibAtrac9 STATIC ${LIBATRAC9_SOURCES})
+target_include_directories(LibAtrac9 PUBLIC "${kyty_atrac9_dir}")
 
 set(TRACY_STATIC ON CACHE BOOL "" FORCE)
 set(TRACY_ENABLE ON CACHE BOOL "" FORCE)
@@ -284,9 +265,6 @@ set(TRACY_DELAYED_INIT ON CACHE BOOL "" FORCE)
 set(TRACY_MANUAL_LIFETIME ON CACHE BOOL "" FORCE)
 add_subdirectory(tracy EXCLUDE_FROM_ALL)
 if (TARGET TracyClient)
-	if (MSVC)
-		target_compile_options(TracyClient PRIVATE /WX-)
-	endif()
 	if (CLANG)
 		target_compile_options(TracyClient PRIVATE
 			-Wno-error
@@ -295,8 +273,4 @@ if (TARGET TracyClient)
 			-Wno-unused-variable
 		)
 	endif()
-endif()
-
-if (CLANG AND MSVC)
-add_subdirectory(winpthread)
 endif()

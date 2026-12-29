@@ -1,0 +1,16 @@
+{
+  "addcont": [
+    {"label": "85y-je", "package_type": 3, "download_status": 4},
+    {"label": "5d5c48", "package_type": 3, "download_status": 4},
+    {"label": "_mtqu6", "package_type": 3, "download_status": 4}
+  ],
+  "env": {
+    "KYTY_NATIVE_GPU_GFX_GPU_WAITS": "0",
+    "KYTY_NATIVE_GPU_SAMPLE_ADJUST": "all",
+    "KYTY_NATIVE_GPU_SHADER_ARENA_MIB": "128"
+  },
+  "env_stock_kernel": {
+    "KYTY_NATIVE_GPU_CHUNK_DW": "16384",
+    "KYTY_NATIVE_GPU_CHUNK_STREAM": "0"
+  }
+}

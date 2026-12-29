@@ -1,4 +1,5 @@
 #include "common/liveFlags.h"
+#include "kernel/consoleRules.h"
 #include "kernel/memory.h"
 #include "kernel/memoryBudget.h"
 
@@ -11,8 +12,10 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeOnly.h"
 #include "libs/dialog.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -1207,19 +1210,6 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
-bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
-	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
-		if (!Graphics::GuestGpu::IsGpuThread()) {
-			return false;
-		}
-		auto& buffers = GetGpuResources().GetBufferCache();
-		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-			buffers.ReadMemory(vaddr, size);
-		}
-	}
-	return TryReadBacking(vaddr, data, size);
-}
-
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.
@@ -1246,13 +1236,6 @@ void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	}
 }
 
-void InvalidateMemory(uint64_t vaddr, uint64_t size) {
-	if (size == 0) {
-		return;
-	}
-	(void)GetGpuResources().InvalidateMemory(vaddr, size);
-}
-
 void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
 	g_gpu_resources = resources;
@@ -1271,7 +1254,36 @@ bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noex
 		return true;
 	}
 #endif
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+	// A page mapped for the GPU is open to the title but for moments: a block being moved, a window or mapping being
+	// replaced by another thread. The access is retried; one that keeps faulting is a real error and gets the report.
+	if (g_gpu_resources == nullptr || !g_gpu_resources->IsMapped(fault_vaddr, 1)) {
+		return false;
+	}
+	using Clock = std::chrono::steady_clock;
+	constexpr uint32_t             kMaxRetries = 16;
+	constexpr auto                 kInARow     = std::chrono::milliseconds(100); // later ones are a new case
+	thread_local uint64_t          last_page   = 0;
+	thread_local uint32_t          retries     = 0;
+	thread_local Clock::time_point last_fault {};
+	const uint64_t                 page = fault_vaddr & ~uint64_t {0x3fff};
+	const auto                     now  = Clock::now();
+	retries    = page == last_page && now - last_fault < kInARow ? retries + 1 : 1;
+	last_page  = page;
+	last_fault = now;
+	if (retries > kMaxRetries) {
+		std::printf("Memory: a guest access to 0x%016" PRIx64 ", mapped for the GPU, faulted %u times in a row\n", fault_vaddr, retries);
+		std::fflush(stdout);
+		return false;
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (retries == 1 && logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+		std::printf("Memory: a guest access to 0x%016" PRIx64 ", mapped for the GPU, faulted: retried\n", fault_vaddr);
+		std::fflush(stdout);
+	}
+	if (retries > 4) {
+		std::this_thread::sleep_for(std::chrono::microseconds(200)); // (what holds the page may need the CPU)
+	}
+	return true;
 }
 
 Libs::Graphics::NativeGpu::GemBacking* GetGemBacking() {
@@ -1918,9 +1930,8 @@ void PhysicalMemory::ClearEmptyBlockMarks(uint64_t start, uint64_t size) {
 }
 
 // Live (common/liveFlags.h): KYTY_AMM_RESIDENT_PACK switches the resident packing for the next placements while a game
-// runs; =0 brings back best fit inside one block. Both readers below ask it, so a change takes effect on the next map
-// whichever way KYTY_AMM_FAST_RESERVE sends it.
-// Off by default (etisare's dev; =1 opts in), as the other defaults taken from his branch on 2026-12-12.
+// runs. Off by default (best fit inside one block); =1 opts in until it is measured on the box. Both readers below ask
+// it, so a change takes effect on the next map whichever way KYTY_AMM_FAST_RESERVE sends it.
 static bool AutomaticResidentPackOn() {
 	static const Common::Live::Int flag("KYTY_AMM_RESIDENT_PACK", 0);
 	return flag.Get() != 0;
@@ -1928,14 +1939,14 @@ static bool AutomaticResidentPackOn() {
 
 // The pool's pages for one AMM map, in as few contiguous pieces as the free list allows: each piece is a host mapping
 // and a GPU page-table update of its own (the PS5 maps any pages with one page-table write, so its pieces cost nothing).
-// With GEM backing (#61, dev c955d5b0; KYTY_AMM_RESIDENT_PACK, live, AutomaticResidentPackOn): already-resident blocks
-// first, at the lowest block indices (inside one resident block -> across resident blocks -> scattered over the largest
-// resident holes, at most KYTY_AMM_MAX_RESIDENT_PIECES pieces -> the lowest range inside one block -> mixed), so the
-// upper AMM blocks drain empty and MaybeDemoteUnusedAutomaticBlocks can give their GTT back instead of the pool climbing
-// for good.
-// KYTY_AMM_RESIDENT_PACK=0: the smallest free range that holds it all, placed so it stays inside one GEM block (16 MiB)
-// where that range allows; otherwise the lowest free addresses first. KYTY_AMM_FIRST_FIT=1 (or the older
-// KYTY_AMM_POOL_FIRST_FIT=1): always the lowest free addresses first.
+// The smallest free range that holds it all, placed so it stays inside one GEM block (16 MiB) where that range allows;
+// otherwise the lowest free addresses first. KYTY_AMM_FIRST_FIT=1 (or the older KYTY_AMM_POOL_FIRST_FIT=1): always the
+// lowest free addresses first, as before.
+// KYTY_AMM_RESIDENT_PACK=1 (dev c955d5b0; live, AutomaticResidentPackOn; off by default on this line until measured on
+// the box), with GEM backing: strongly
+// prefers already-resident blocks at the lowest block indices (single resident block -> contiguous resident blocks ->
+// bounded scatter across largest resident holes, KYTY_AMM_MAX_RESIDENT_PIECES -> lowest unpromoted block) so upper AMM
+// blocks drain completely empty for GTT reclamation (KYTY_AMM_DEMOTE) instead of marching high-water upward.
 bool PhysicalMemory::ReserveAutomaticLegacy(uint64_t size, PhysicalRanges* ranges) {
 	static const bool first_fit = [] {
 		const char* v = std::getenv("KYTY_AMM_FIRST_FIT");
@@ -2892,10 +2903,13 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 	const uint64_t map_alignment =
 	    alignment_shift != 0 ? uint64_t {1} << alignment_shift : PAGE_SIZE;
 
-	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
-
+	// A protection without an access bit (0x100 alone) is taken, and a query gives it back (a PS5 Pro 11.60, our own probe). That nobody can touch
+	// the memory was not tried there.
+	VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
 	if (!DecodeMemoryProtection(prot, &mode)) {
-		EXIT("unknown prot: %d\n", prot);
+		char line[128];
+		std::snprintf(line, sizeof(line), "[kernel] flexible memory mapped with protection 0x%x, which names no access: nobody can touch it", static_cast<unsigned>(prot));
+		Common::Live::StatOnce("flexible-no-access", line);
 	}
 
 	// Guest threads may use a mapping that MAP_FIXED replaces: until the new one is in place,
@@ -3223,18 +3237,18 @@ static void UnmapGpuRanges(const std::vector<VirtualRanges::Range>& ranges) {
 }
 
 #if KYTY_GEM_BACKING_SUPPORTED
-// KYTY_AMM_DEMOTE (from dev c955d5b0): unused whole AMM GEM blocks are demoted after a cooldown. Live
-// (common/liveFlags.h): =1 starts and =0 stops demoting free blocks from then on (demoted ones stay demoted).
-// MapAutomaticMemory also asks it so that with the switch off it skips the block residency check and the /proc/meminfo
-// read that only feed the demotion.
-// Off by default (etisare's dev; =1 opts in).
+// KYTY_AMM_DEMOTE=1 (from dev c955d5b0; off by default on this line until measured on the box): unused whole AMM GEM
+// blocks are demoted after a cooldown. Live (common/liveFlags.h): =1 starts and =0 stops demoting free blocks from then
+// on (demoted ones stay demoted). MapAutomaticMemory also asks it so that with the switch off it skips the block
+// residency check and the /proc/meminfo read that only feed the demotion.
 static bool AutomaticDemoteEnabled() {
 	static const Common::Live::Int enabled("KYTY_AMM_DEMOTE", 0);
 	return enabled.Get() != 0;
 }
 #endif
 
-// Demotes unused whole AMM GEM blocks after a cooldown to prevent monotonic GTT growth (KYTY_AMM_DEMOTE, live).
+// Demotes unused whole AMM GEM blocks after a cooldown to prevent monotonic GTT growth (KYTY_AMM_DEMOTE=1, live; off
+// by default).
 // Caller holds g_memory_operation_mutex (and must NOT hold g_memory_state_mutex).
 static void MaybeDemoteUnusedAutomaticBlocks(bool urgent = false) {
 #if KYTY_GEM_BACKING_SUPPORTED
@@ -3347,16 +3361,24 @@ static int UnmapMemory(uint64_t vaddr, size_t len) {
 	     "\t len   = 0x%016" PRIx64 "\n",
 	     vaddr, len);
 
-	constexpr uint64_t page_size = 0x4000;
-	if (len == 0 || (vaddr & (page_size - 1)) != 0 || len > UINT64_MAX - vaddr - (page_size - 1)) {
+	// Every page the range touches goes; pages with nothing on them are skipped, also when that is all of them.
+	constexpr uint64_t PAGE_MASK   = 0x3fff;
+	constexpr uint64_t ADDRESS_END = uint64_t {1} << 47u;
+	const uint64_t     start       = vaddr & ~PAGE_MASK;
+	if (len == 0 || start == 0 || vaddr >= ADDRESS_END || len > ADDRESS_END - vaddr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-	len = (len + page_size - 1) & ~(page_size - 1);
+	const uint64_t                    end = (vaddr + len + PAGE_MASK) & ~PAGE_MASK;
 	std::vector<VirtualRanges::Range> ranges;
-	if (!g_virtual_ranges->QuerySpan(vaddr, len, &ranges)) {
-		return KERNEL_ERROR_EACCES;
+	if (g_virtual_ranges->QueryFragments(start, end - start, &ranges) != end - start || start != vaddr) {
+		static std::atomic<bool> told {false};
+		if (!told.exchange(true, std::memory_order_relaxed)) {
+			Common::Live::StatOnce("munmap-hole", "[kernel] the title unmaps a range with a hole or from inside a page: done, as on a console (refused before 2026-12-27)");
+		}
 	}
-	UnmapMemoryOwners(ranges, [] {});
+	if (!ranges.empty()) {
+		UnmapMemoryOwners(ranges, [] {});
+	}
 	return OK;
 }
 
@@ -3483,13 +3505,15 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 	     "\t info_size = 0x%016" PRIx64 "\n",
 	     offset, flags, info_size);
 
+	// A PS5 (12.40) takes a larger buffer as well and fills these 24 bytes of it.
 	struct QueryInfo {
 		int64_t start;
 		int64_t end;
 		int     memory_type;
+		int     reserved;
 	};
 
-	if (offset < 0 || (flags != 0 && flags != 1) || info_size != sizeof(QueryInfo) ||
+	if (offset < 0 || (flags != 0 && flags != 1) || info_size < sizeof(QueryInfo) ||
 	    info == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
@@ -3526,6 +3550,7 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 			query_info->start       = static_cast<int64_t>(PhysicalMemory::Size());
 			query_info->end         = static_cast<int64_t>(PhysicalMemory::Size());
 			query_info->memory_type = 0;
+			query_info->reserved    = 0;
 			LOGF_COLOR(Log::Color::Green, "\t terminal    = true\n\t[Ok]\n");
 			return OK;
 		}
@@ -3537,6 +3562,7 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 	query_info->start       = static_cast<int64_t>(block.start_addr);
 	query_info->end         = static_cast<int64_t>(block.start_addr + block.size);
 	query_info->memory_type = block.memory_type;
+	query_info->reserved    = 0;
 
 	LOGF_COLOR(Log::Color::Green,
 	           "\t start       = %016" PRIx64 "\n"
@@ -4254,6 +4280,12 @@ void TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(uint
 	g_test_automatic_block_resident = is_resident;
 }
 
+void TestSetAutomaticFastReserve(int mode) {
+	std::lock_guard lock(g_memory_operation_mutex);
+	std::lock_guard state(g_memory_state_mutex);
+	g_physical_memory->m_test_fast_reserve = mode;
+}
+
 void TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms, size_t keep_spare,
                                          size_t max_demote, std::vector<uint64_t>* out_blocks) {
 	std::lock_guard lock(g_memory_operation_mutex);
@@ -4821,6 +4853,18 @@ void SetProgramMemoryProtection(uint64_t vaddr, uint64_t size, VirtualMemory::Mo
 #endif
 }
 
+uint32_t MakeRuntimeMemoryGpuResident(uint64_t vaddr, uint64_t size) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (auto* gem = GetGemBacking(); gem != nullptr && vaddr != 0 && size != 0) {
+		return gem->PromoteGuestRange(vaddr, size);
+	}
+#else
+	(void)vaddr;
+	(void)size;
+#endif
+	return 0;
+}
+
 uint64_t AllocateRuntimeMemory(uint64_t search_addr, uint64_t size, VirtualMemory::Mode mode,
                                const char* name, bool fixed) {
 	return AllocateGuestRuntimeMemory(search_addr, size, mode, name, VirtualRangeType::Runtime,
@@ -4863,6 +4907,16 @@ bool ProtectGuestMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode,
 	NativeGpuRebindGpuRange(aligned_addr, aligned_size);
 #endif
 	return true;
+}
+
+bool IsGuestReadable(uint64_t vaddr, uint64_t size) {
+	// As DecodeMemoryProtection maps it: what may be read or written by either processor can be read here.
+	constexpr int READABLE = PROT_CPU_READ | PROT_CPU_WRITE | PROT_GPU_READ | PROT_GPU_WRITE;
+	std::vector<VirtualRanges::Range> ranges;
+	std::shared_lock                  state(g_memory_state_mutex);
+	return g_virtual_ranges->QuerySpan(vaddr, size, &ranges) && std::all_of(ranges.begin(), ranges.end(), [](const auto& range) {
+		       return IsCommittedRangeType(range.type) && (range.protection & READABLE) != 0;
+	       });
 }
 
 bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
@@ -4964,6 +5018,18 @@ static void RetypeMemory(uint64_t vaddr, uint64_t size, int type) {
 #endif
 }
 
+constexpr uint32_t MEMORY_TYPES = 21;
+
+// Whether [start, end) has mapped memory that no type can be given to: all but direct and pooled memory.
+static bool HoldsMemoryWithoutType(uint64_t start, uint64_t end) {
+	std::vector<VirtualRanges::Range> ranges;
+	std::lock_guard                   state(g_memory_state_mutex);
+	g_virtual_ranges->QueryFragments(start, end - start, &ranges);
+	return std::ranges::any_of(ranges, [](const auto& r) {
+		return IsCommittedRangeType(r.type) && r.type != VirtualRangeType::Direct && r.type != VirtualRangeType::Pooled;
+	});
+}
+
 int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int prot) {
 	PRINT_NAME();
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
@@ -4986,7 +5052,7 @@ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int
 	// The type and protection of direct memory in one call: types 0 to 20, no execute bit, type 10 only readable.
 	const auto     vaddr = reinterpret_cast<uint64_t>(addr);
 	const uint64_t last  = vaddr + len;
-	if (last < vaddr || ((last + 0x3fffu) & ~uint64_t {0x3fff}) < last || static_cast<uint32_t>(type) >= 21u ||
+	if (last < vaddr || ((last + 0x3fffu) & ~uint64_t {0x3fff}) < last || static_cast<uint32_t>(type) >= MEMORY_TYPES ||
 	    (prot & 0xfc08) != 0) {
 		return KERNEL_ERROR_EINVAL;
 	}
@@ -4999,15 +5065,8 @@ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int
 	if (start == end) {
 		return OK;
 	}
-	{
-		std::vector<VirtualRanges::Range> ranges;
-		std::lock_guard                   state(g_memory_state_mutex);
-		g_virtual_ranges->QueryFragments(start, end - start, &ranges);
-		for (const auto& r: ranges) {
-			if (IsCommittedRangeType(r.type) && r.type != VirtualRangeType::Direct && r.type != VirtualRangeType::Pooled) {
-				return KERNEL_ERROR_EOPNOTSUPP;
-			}
-		}
+	if (HoldsMemoryWithoutType(start, end)) {
+		return KERNEL_ERROR_EOPNOTSUPP;
 	}
 	if (const int result = ProtectMemory(addr, len, prot); result != OK) {
 		return result;
@@ -5178,8 +5237,27 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 				result = UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
 				break;
 			case MAP_OP_PROTECT:
-			case MAP_OP_TYPE_PROTECT:
 				result = ProtectMemory(entry->start, entry->length, entry->protection);
+				break;
+			case MAP_OP_TYPE_PROTECT:
+				if (static_cast<uint32_t>(entry->type) >= MEMORY_TYPES) {
+					result = KERNEL_ERROR_EINVAL;
+					break;
+				}
+				// A console refuses flexible memory, as sceKernelMtypeprotect does (a PS5 Pro 11.60, our own probe).
+				if (const auto start = reinterpret_cast<uint64_t>(entry->start);
+				    HoldsMemoryWithoutType(start & ~uint64_t {0x3fff}, (start + entry->length + 0x3fff) & ~uint64_t {0x3fff}) &&
+				    ConsoleRuleApplies(ConsoleRule::BatchRetypeFlexible)) {
+					result = KERNEL_ERROR_EOPNOTSUPP;
+					break;
+				}
+				result = ProtectMemory(entry->start, entry->length, entry->protection);
+				if (result == OK) {
+					constexpr uint64_t PAGE_MASK = 0x3fff;
+					const auto         start     = reinterpret_cast<uint64_t>(entry->start);
+					const uint64_t     first     = start & ~PAGE_MASK;
+					RetypeMemory(first, ((start + entry->length + PAGE_MASK) & ~PAGE_MASK) - first, entry->type);
+				}
 				break;
 			case MAP_OP_MAP_FLEXIBLE:
 				result = MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags,
@@ -5504,6 +5582,28 @@ int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outp
 	}
 
 	return OK;
+}
+
+uint64_t ReleaseUnusedDirectBacking(uint64_t offset, uint64_t len) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	auto* gem = GetGemBacking();
+	if (gem == nullptr || len == 0) {
+		return 0;
+	}
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	const uint64_t                        bs       = Libs::Graphics::NativeGpu::GemBacking::BlockSize();
+	uint64_t                              released = 0;
+	for (uint64_t i = (offset + bs - 1) / bs; (i + 1) * bs <= offset + len; ++i) {
+		if (gem->IsBlockResident(i) && gem->DemoteBlockIfUnused(i)) {
+			released += bs;
+		}
+	}
+	return released;
+#else
+	(void)offset;
+	(void)len;
+	return 0;
+#endif
 }
 
 DebugStats GetDebugStats() {

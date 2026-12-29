@@ -5,7 +5,7 @@
 > else: Home menu > **Benchmark** records a drive once, then replays exactly that drive and measures it (frame times,
 > stutters, CPU, GPU, memory, disk), each run compared with the one before. See
 > [tools/kytyps5-native/bench](tools/kytyps5-native/bench/README.md). It uses Vice Suite (CC BY-NC-SA 4.0, credits
-> there). Everything else is MastaG's work, unchanged.
+> there). Everything else is MastaG's work, unchanged. Based on MastaG's `18d977c85` (2026-12-29).
 >
 > [![Benchmark results](tools/kytyps5-native/bench/screenshots/6-results-compared.jpg)](tools/kytyps5-native/bench/README.md#screenshots)
 >
@@ -14,11 +14,12 @@
 > ```
 > README.md                                  this note
 > src/graphics/
-> ├── native_gpu/nativeGpu.cmake             installs bench/ next to kytyps5-run.sh (so into the AppImage)
+> ├── native_gpu/nativeGpu.cmake             installs bench/ next to kytyps5-run.sh (so into the AppImage); the test
 > └── presentation/
 >     ├── gameMenu.cpp                       the Home menu's Benchmark page and the REC / REPLAY indicator
 >     ├── gameMenu.h
 >     └── systemOverlay.cpp                  draws the indicator
+> tests/BenchmarkMenuTests.cpp               new: the Benchmark page and its results
 > tools/kytyps5-native/
 > ├── kytyps5-run.sh                         starts the benchmark's session after the menu's restart
 > └── bench/                                 new
@@ -78,6 +79,14 @@ rename it, run `--add-shortcuts` (and `--install-desktop`) again.
 
 ## Requirements
 
+**Supported setup: CachyOS with the [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) kernel and the
+BC-250 repository's Mesa.** This fork's native GPU path, its title defaults and its fixes are developed and tested on
+exactly that kernel and Mesa, so it is the only setup we can reproduce problems on. Bug reports from other systems,
+kernels or Mesa builds (SteamOS, Bazzite, a stock CachyOS kernel, ...) are closed: we cannot help diagnose them.
+Pull requests that fix a problem on another system are welcome. On those systems, use
+[Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native). The notes for other systems further down are
+kept for reference only.
+
 `--doctor` checks all of this and changes nothing:
 
 ```sh
@@ -87,19 +96,20 @@ rename it, run `--add-shortcuts` (and `--install-desktop`) again.
 | What | Needed | Why |
 | --- | --- | --- |
 | **AMD BC-250** | yes | The build targets the BC-250's PS5 APU (GPU `1002:13fe`) and its Zen 2 CPU (x86-64-v3). Ordinary PC GPUs do not work. |
-| **A kernel with Valve's explicit sync** (`AMDGPU_VM_EXPLICIT_SYNC`) | highly recommended | SteamOS's kernel, or CachyOS with the [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) kernels, which carry it (patches 0030/0031) together with the BC-250 amdgpu patches: the 40 CU unlock, KFD end-of-pipe events and TLB flushes, deferred TLB flushes (0032), partial unmaps that keep the rest of a mapping mapped (0033: fixes GPU page faults on 7.4-rc5, and Kyty then skips its PRT pre-splits), several pages mapped per CPU fault on GPU memory (0034), fast bulk unmaps (0035), page-table updates a running GPU job sees without ending it (0036, which the streaming title defaults use) and opt-in 2 MiB CPU mappings of GPU memory (0037, `amdgpu.bc250_huge_fault=1`). Without explicit sync every change to the game's GPU memory map waits for all of the game's GPU work, and games that stream their assets stutter. The game's log says `this kernel takes no AMDGPU_VM_EXPLICIT_SYNC` when it is missing. |
+| **The [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) kernel** | yes (supported setup) | It carries Valve's explicit sync (`AMDGPU_VM_EXPLICIT_SYNC`, patches 0030/0031) together with the BC-250 amdgpu patches: the 40 CU unlock, KFD end-of-pipe events and TLB flushes, deferred TLB flushes (0032), partial unmaps that keep the rest of a mapping mapped (0033: fixes GPU page faults on 7.4-rc5, and Kyty then skips its PRT pre-splits), several pages mapped per CPU fault on GPU memory (0034), fast bulk unmaps (0035), page-table updates a running GPU job sees without ending it (0036, which the streaming title defaults use) and opt-in 2 MiB CPU mappings of GPU memory (0037, `amdgpu.bc250_huge_fault=1`). Without explicit sync every change to the game's GPU memory map waits for all of the game's GPU work, and games that stream their assets stutter. The game's log says `this kernel takes no AMDGPU_VM_EXPLICIT_SYNC` when it is missing. |
 | **VRAM 512 MB** in the BIOS | yes, for large games | The rest of the 16 GB is RAM: large games use 12-14 GB of it. Modded P3.00 "Chipset Menu" BIOS: *Chipset → GFX Configuration → UMA Frame Buffer Size → 512M*. Stock BIOS, without flashing: `sudo ./bc250memcfg UMA_SIZE 512` with [bc250_memcfg](https://github.com/fanoush/bc250_memcfg). `cat /sys/class/drm/card*/device/mem_info_vram_total` then shows 536870912. |
 | **`ttm.pages_limit=3670016`** | yes | 14 GiB of GTT. Without it games over 8 GiB of memory stall while loading. |
 | **`amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0`** | yes | Lets Kyty run the game's async compute on KFD queues. Without them games heavy on async compute stop on a black screen or are unplayable. They apply to every program on the board. |
+| **`amdgpu.bc250_winmap=1 amdgpu.bc250_winmap_onejob=1`** | recommended | linux-cachyos-bc250 only, off by default there. Games that stream a lot map and unmap memory all the time; with these the kernel takes whole batches at once (`KYTY_AMM_WINMAP`, on by default in Kyty) and writes their GPU page tables in one job. The log then says `[amm-winmap] on`. The Decky plugin's *Kernel config* sets them too. |
 | **All compute units unlocked** | recommended | 40 on most boards (36 or 38 on some) instead of the fused 24, about 60% of the GPU. Either `amdgpu.bc250_cc_write_mode=3` on linux-cachyos-bc250 (or the module from [`tools/bc250-amdgpu`](tools/bc250-amdgpu/README.md) on SteamOS), or a tool that unlocks them after boot through umr. After a umr unlock the driver still reports the fused count, so `--doctor` only shows the number. |
 | **Member of the group `render`** | yes | `/dev/kfd` and the GPU helper's socket belong to it. `--install-helper` adds you. Log out and back in afterwards. |
 | **The GPU helper `kyty-lodhw`** | recommended | A small service running as root: [below](#the-gpu-helper-kyty-lodhw). `--install-helper` installs it. |
 | **zswap's shrinker off** | recommended, with zswap | With it on, zswap writes cold pages to the swap device in the background, and the emulator's threads wait on the disk for them while a game streams. `--install-helper` turns it off (`/etc/tmpfiles.d/kytyps5-zswap.conf`, now and at every boot; `--install-helper --remove` takes it away). |
-| **Mesa RADV** | yes | Vulkan for presentation and fallback: the distribution's, or linux-cachyos-bc250's `mesa-git`. |
+| **The BC-250 repository's Mesa** (RADV) | yes (supported setup) | Vulkan for presentation, the upscalers and frame generation, with the BC-250 patches Kyty uses (DCC import of display buffers, FSR 4, DirectMesh). |
 | **A GPU clock governor** | recommended | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) (`cyan-skillfish-governor-smu` in the BC-250 repository; on SteamOS through [bc250-steamos](https://github.com/keyboardspecialist/bc250-steamos)). Without one the GPU stays near 1500 MHz. |
 | **`python3`, `xprop`, systemd** | yes | The game runner and `--add-shortcuts` are scripts. `xprop` (`xorg-xprop`, `x11-utils`) is needed for games started from Steam. Pillow (`python-pillow`) converts a game's `.dds` pictures for Steam. SteamOS, CachyOS and Bazzite have them. |
 | **FUSE** | for the AppImage | SteamOS, CachyOS and Bazzite have it. Without it: `./KytyPS5-Native-x86_64.AppImage --appimage-extract` and run `squashfs-root/AppRun` instead. |
-| **Your games** | yes | Decrypted dumps: a folder with `eboot.bin` and `sce_sys/param.json`, or a ZArchive (`.zar`) of one. No firmware or keys are needed. |
+| **Your games** | yes | Decrypted dumps: a folder with `eboot.bin` and `sce_sys/param.json`, a ZArchive (`.zar`), or a plaintext debug/fake PS5 package (`.pkg`/`.fpkg`). No firmware or keys are needed. |
 
 Also good to know:
 
@@ -114,12 +124,12 @@ Also good to know:
 The kernel parameters, in one line:
 
 ```
-ttm.pages_limit=3670016 amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0 amdgpu.bc250_cc_write_mode=3
+ttm.pages_limit=3670016 amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0 amdgpu.bc250_winmap=1 amdgpu.bc250_winmap_onejob=1 amdgpu.bc250_cc_write_mode=3
 ```
 
 - **CachyOS with Limine** (appends inside the quotes of the `KERNEL_CMDLINE[default]+="…"` line):
   ```sh
-  sudo sed -i 's|^\(KERNEL_CMDLINE\[default\]+=".*\)"$|\1 ttm.pages_limit=3670016 amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0 amdgpu.bc250_cc_write_mode=3"|' /etc/default/limine
+  sudo sed -i 's|^\(KERNEL_CMDLINE\[default\]+=".*\)"$|\1 ttm.pages_limit=3670016 amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0 amdgpu.bc250_winmap=1 amdgpu.bc250_winmap_onejob=1 amdgpu.bc250_cc_write_mode=3"|' /etc/default/limine
   sudo limine-mkinitcpio
   ```
 - **GRUB** (Arch, SteamOS): add them to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then
@@ -150,15 +160,20 @@ Leave out `amdgpu.bc250_cc_write_mode=3` on a kernel without the BC-250 patch, o
   [docs/BC250-CHANGES.md](docs/BC250-CHANGES.md) for the switches). Tested games also get defaults of their own
   (`title-defaults`). Every game starts with its own upscaler (TAA) and without frame generation. The in-game menu
   (PS / HOME button) chooses the upscaler (HLX FSR 4 / DLSS only for the tested games, which have a profile), frame
-  generation and the flip rate cap (30 fps at 60 Hz, or every vblank) per game, live; the choice sticks for the next
+  generation and the frame rate cap (60, 30 or 20 fps, or the game's own) per game, live; the choice sticks for the next
   start. A new upscaler's render resolution needs a restart of the game.
 - **Patches**: PS Patch System `.xml` files go in `~/.config/KytyPS5-Native/patches/<title id>.xml`; turn them on in
   the in-game menu.
 - **A USB DualSense** gets speaker 50% and haptics 90% at every start (`KYTYPS5_DS_SPEAKER=…`,
   `KYTYPS5_DS_HAPTICS=…`, or `off`). While a game runs its touch pad is the game's, not the desktop's mouse, and the
   mouse cursor is hidden (`KYTYPS5_HIDE_CURSOR=0` in the env file keeps it).
+- **VR**: titles made for the PS VR2 can be played in a headset at another PC, once KytyLink is on (off by default): [docs/VR.md](docs/VR.md).
 - **`.zar` games read faster as KYL4** (LZ4 blocks instead of zstd, about 12% bigger, thanks to Cralant):
   `--kyl4conv <in.zar> <out.zar>` converts one; Kyty reads both kinds.
+- **`.pkg` / `.fpkg` games** are read directly, without extracting. Only plaintext debug/fake packages are
+  supported (`\x7FFIH` signed byte `0x00` and the `PPRPLAIN-NOAUTH!` outer PFS seed); retail or encrypted
+  packages need console keys. The reader needs Rust's `cargo` at build time (`-DKYTY_ENABLE_PKG=OFF`
+  disables it; if cargo is missing, CMake disables the reader automatically).
 
 Everything the AppImage can do: `--help`.
 
@@ -250,15 +265,16 @@ emulator's own fallbacks. With Secure Boot (kernel lockdown) it cannot reach the
 # KytyPS5-Native BC-250 — plug-and-play beta
 
 A ready-to-play package of this community **GitHub fork of [Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native)** (not a separate emulator, not an official Sony project) for the
-**AMD BC-250** on **SteamOS** and **CachyOS** (Bazzite and other Arch/Fedora systems are supported by the setup but
-less tested). Download one file, prepare your system once, add **your own games**, and play. Every fix, per-game
+**AMD BC-250** on **CachyOS** with the [linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) kernel and
+the BC-250 repository's Mesa. That is the only supported setup: on **SteamOS**, **Bazzite** or another system, use
+[Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native) instead. Download one file, prepare your system once, add **your own games**, and play. Every fix, per-game
 setting, cheat list and upscaler this fork uses is already inside the package.
 
 The only things you provide:
 
-- **Your games** (PS5 games you own, as extracted folders or `.zar` archives).
+- **Your games** (PS5 games you own, as extracted folders, `.zar` archives, or plaintext debug/fake `.pkg`/`.fpkg` packages).
 - **Optionally, your Lossless Scaling** (from Steam), only if you want Lossless Scaling frame generation. Everything
-  else, including HLX FSR 4 upscaling and native FSR 3 frame generation, works without it.
+  else, including HLX FSR 4 upscaling and native FSR 3.1.4 frame generation, works without it.
 
 > [!IMPORTANT]
 > Unaffiliated with Sony Interactive Entertainment or PlayStation. No games, firmware, keys or saves are included.
@@ -296,7 +312,7 @@ installer, if you use it).
 | --- | --- |
 | Hardware | AMD BC-250 (GPU `1002:13fe`). Ordinary PC GPUs are not supported. |
 | BIOS | **512 MB UMA / VRAM.** On the modded P3.00 "Chipset Menu" BIOS: *Chipset → GFX Configuration → UMA Frame Buffer Size → 512M*. On the stock BIOS, set it without flashing with [bc250_memcfg](https://github.com/fanoush/bc250_memcfg): `sudo ./bc250memcfg UMA_SIZE 512`. More VRAM takes RAM that games need. |
-| System | SteamOS 3.9 (tested: 3.9.5), CachyOS (tested), or another x86-64 Linux with glibc 2.38+, a working amdgpu/Mesa (RADV) stack and systemd. |
+| System | CachyOS with the linux-cachyos-bc250 kernel and the BC-250 repository's Mesa (the supported setup; SteamOS, Bazzite and others: [Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native)). |
 | GPU driver | **The patched BC-250 amdgpu with its compute units unlocked: 36 or more active** (40 on most boards, 36 or 38 on some; the stock driver leaves 24, about 60% of the GPU). See [Patched amdgpu](#required-patched-amdgpu-all-compute-units). `--doctor` checks it. |
 | RAM | 16 GB (the BC-250's). Large games use about 13–14 GB of it; see [Memory](#memory-why-the-session-matters). |
 | Disk | About 2.5 GB for KytyPS5, plus your games. |
@@ -385,6 +401,9 @@ In the launcher: **Settings → Game folders → Add**, and pick the folder that
 
 - **Extracted games:** a folder with `eboot.bin` and `sce_sys/param.json`.
 - **`.zar` archives:** played directly, without extracting.
+- **`.pkg` / `.fpkg` debug packages:** played directly, without extracting. Only plaintext/no-auth debug
+  packages (`\x7FFIH` signed byte `0x00`, `PPRPLAIN-NOAUTH!` outer PFS seed) are supported; retail or encrypted
+  packages are not. Building `.pkg` support needs `cargo` (`-DKYTY_ENABLE_PKG=OFF` disables it).
 - **Updates and DLC:** keep them merged into the game (the usual patched dumps). For Ghost of Yōtei, the
   Complete Edition's add-on licences are registered automatically.
 
@@ -442,7 +461,7 @@ The [tested games](#tested-games) start with their tested choice.
 | **Upscaler → Auto** | HLX FSR 4 once KytyPS5 has verified the game's upscaler inputs; the game's own otherwise. | Nothing. |
 | **Upscaler → Game** | The game's own upscaler. | Nothing. |
 | **Render preset** | Render resolution the upscaler starts from: DLAA, Ultra Quality, **Quality** (2560×1440 for 4K), Balanced, Performance, or Dynamic (the game's own). | |
-| **Native frame generation → FSR 3** | KytyPS5's own FSR 3.1 frame interpolation from the game's depth and motion vectors. **Auto** turns it on below 50 FPS. | Free RAM (it pauses itself rather than run the game out of memory). |
+| **Native frame generation → FSR 3.1.4 FG** | KytyPS5's own FSR 3.1.4 frame generation (AMD FidelityFX SDK 1.1.4, with Kyty's fixes) from the game's depth and motion vectors. **Auto** turns it on below 50 FPS. | Free RAM (it pauses itself rather than run the game out of memory). |
 | **Lossless Scaling FG → Fixed 2× / Adaptive 60 FPS** | Lossless Scaling frame generation through the bundled [MAKO Renderer](https://github.com/eugeniosegala/MAKO) 4.6.0. Replaces native frame generation for that launch. | **Your** Lossless Scaling. |
 
 Only one game upscaler interface is replaced; titles KytyPS5 has no verified route for keep their own upscaler, and
@@ -475,8 +494,9 @@ runs takes memory from upscaling and frame generation:
 
 - **Native frame generation** needs about 320 MB free and pauses itself below that (`"why":"memory"` in the log),
   resuming when memory is available again.
-- **HLX upscaling** stops if the system runs out of memory (the game continues with its own FSR 3; select it again
-  to retry).
+- **Upscaling** (HLX and FSR 3.1) gives its memory back when the system runs short, and does not start where there is too little.
+  The game goes on with its own upscaler, the menu says "too little memory. It starts by itself", and Kyty's starts
+  as soon as there has been room for it for some seconds: 10 at first, longer after each time that it did not last.
 
 So for the best results play in **PS5 Minimal Mode** (or Steam Game Mode), not in a desktop with other apps open.
 With the stock amdgpu, frame generation can still stay paused in the heaviest scenes; the
@@ -484,7 +504,7 @@ With the stock amdgpu, frame generation can still stay paused in the heaviest sc
 
 ### The streaming open-world title on CachyOS
 
-**Helix Performance + FSR 3 frame generation is the best-performing preset for that title on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
+**Helix Performance + FSR 3.1.4 frame generation is the best-performing preset for that title on BC-250.** It renders at 1080p, upscales to 4K with Helix FSR 4, and interpolates using a 1440p working image. The CachyOS gameplay test measured about **30 rendered FPS and 60 displayed FPS** with FIFO and VRR. **Balanced and Quality have performance issues with frame generation enabled.** Balanced dipped to about 25–28 rendered FPS in the FIFO and VRR test. For either higher-resolution preset, turn off frame generation if you prefer steadier rendering.
 
 KytyPS5 automatically applies the tested profile for its version **01.002.001** when the executable matches. The frame generation fix captures depth and motion vectors during the game's TAA pass, before later passes reuse those buffers. Helix FSR 4 is bundled and sets itself up on first run. VRR depends on the active compositor and display.
 
@@ -508,7 +528,8 @@ version-specific fixes only to the exact versions listed.
 | --- | --- | --- | --- | --- |
 | **Ghost of Yōtei** (Complete Edition) | PPSA26344 | 02.002.000 | the game's own TAA; HLX FSR 4 (Quality, 4K output) in the menu | Plays on SteamOS and CachyOS. Complete Edition add-on licences registered automatically (fixes the endless loading screen); VideoDec2 frame-size fix for its videos; ray tracing mode uses the reserved graphics VMID fix (verified in a bounded test, not long sessions). Cheats available. |
 | **Demon's Souls** (Deluxe Edition) | PPSA01341 | 01.007.000 | Scream assertion recovery on | Tested on CachyOS. Recovery skips the in-game "Scream" assertion that otherwise stops the game; turn it off in the game's settings if you do not need it. The optional HDR-pass skip only applies to 01.004.000 / 01.007.000. Cheats available. |
-| **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | the game's own TAA; HLX FSR 4 (Performance preset) in the menu | Tested on CachyOS. Its manual upscaling presets are applied only to the exact 01.018.000 EU executable; other regions keep the automatic route. |
+| **Demon's Souls** (EU) | PPSA01342 | 01.007.000 | the game's own TAA; Demon's Souls' upscaler settings | The upscaler profile is shipped for this ID without a check on an EU copy (marked "Not checked on this game yet" in the menu); Kyty refuses it if the executable differs. Memory setting measured on this copy. |
+| **ASTRO BOT** (EU) | PPSA21567 | 01.018.000 | the game's own TAA; HLX FSR 4 or FSR 3.1 (Performance preset) in the menu | Upscaler profile and render presets by David from his EU copy (c300ac2bc), shipped without a check on an EU copy here (marked "Not checked on this game yet" in the menu). Kyty refuses the profile for a different executable and applies a render preset only to an executable holding its original bytes. |
 | **Marvel's Wolverine** | PPSA03671 | 01.001.005 | the game's own TAA; HLX FSR 4 (Balanced preset) in the menu | Tested on CachyOS. Runs at its PS5 frame rates (Fidelity 30, Performance ~60) after fixing the emulator's TSC rate and leaving out the game's GPU frame pacer; the shader scanner handles split shaders, and the emulator restores each compute queue’s active shader when the next command buffer starts. A player confirmed that this build passed the previous opening-area crash. HLX and frame generation use a profile tested with this exact executable; every render preset works in both graphics modes (Fidelity upscales to 4K, Performance to 1440p, which the game stretches to 4K). With frame generation on, Fidelity renders at most 1920x1080: larger sizes leave its 30 fps no room for frame generation and drop to 20-28. For the sharpest Fidelity image, turn frame generation off and use Quality (a steady 30). |
 
 **Cheats:** *game → Settings → Cheats* lists the included cheats for Ghost of Yōtei 02.002.000 (infinite health,
@@ -550,7 +571,7 @@ Start with `--doctor`: every warning names its fix.
 | `GPU helper socket` FAIL in `--doctor` | `--prepare-system` (it installs the helper), or `systemctl status kyty-lodhw.service`. |
 | `Compute units >= 36` or `Patched BC-250 amdgpu` FAIL in `--doctor` | Install the [patched amdgpu](#required-patched-amdgpu-all-compute-units), run `--prepare-system`, reboot. |
 | Frame generation never turns on | Not enough free RAM. Play in PS5 Minimal Mode, close other apps, use the Quality preset (not Dynamic), and check `--doctor` for the patched amdgpu. |
-| HLX upscaling "stopped" | The system ran out of memory; same as above. Select the upscaler again to retry. |
+| The upscaler has "too little memory. It starts by itself" | Same as above. It starts by itself when there is enough. A smaller "Upscale to" or Render resolution needs less: the menu says which would fit. |
 | Upscaling costs more ms than expected | No GPU governor; the GPU stays near 1500 MHz. |
 | Lossless Scaling does nothing | `Lossless.dll` not found: install Lossless Scaling from Steam or use `--setup-lossless`. |
 | Minimal Mode screen stays black | Ctrl+Alt+F4, log in, `sudo /var/lib/kyty-beta-system/session/ps5-minimal-control desktop`. |
@@ -592,8 +613,8 @@ PS5 games natively on the PS5 chip under Linux.
 
 A fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) that runs PS5 games GPU work natively on the
 AMD BC-250. The BC-250 has the PS5's APU ("Oberon", GPU gfx1013), so the title's command buffers
-run on the hardware after a light translation, and its shaders run with small patches. Vulkan stays for
-presentation and as a fallback. It will likely run on a PS5 under Linux too.
+run on the hardware after a light translation, and its shaders run with small patches. Vulkan is used for
+presentation only. It will likely run on a PS5 under Linux too.
 
 > [!IMPORTANT]
 > Not affiliated with Sony Interactive Entertainment or PlayStation. No games or system software are
@@ -629,7 +650,9 @@ Each game has a page in the plugin, also opened from the game's menu in the libr
 version) and its add-ons, each with a switch, and the game's own settings: its present mode
 (Mailbox by default; FIFO suits a game that runs faster than the display) and its audio output
 channels (stereo, 5.1 or 7.1; by default the output device's, so SteamOS's setting, which can also
-be set for every game in the plugin's Audio tab).
+be set for every game in the plugin's Audio tab). The channels are read when the game starts: if the
+default output is switched while a game runs (stereo HDMI to a 5.1 sink, say), the game keeps mixing for
+the old layout until it is restarted.
 
 ### Other systems
 
@@ -641,7 +664,7 @@ sudo ./install-helper.sh   # the root helper as a service (LOD statistics, KFD T
 ./kyty_launcher
 ```
 
-On the BC-250 native mode turns on by itself; `KYTY_NATIVE_GPU=0` turns it off.
+A title's GPU work runs on the PS5's chip only (a BC-250, or a PS5 running Linux); on any other GPU Kyty says so and ends.
 `kyty_emulator --game /path/to/game` runs a game without the launcher, `kyty_emulator --help` lists
 the options.
 
@@ -709,6 +732,20 @@ cmake --build _Build/linux-no-qt --target kyty_emulator --parallel
 
 The helper `kyty-lodhw` is built with the emulator.
 
+The `.pkg`/`.fpkg` archive reader is enabled by default and builds its `kyty_kraken` helper from
+`3rdparty/kyty_kraken/wrapper` with Rust's `cargo`. Without `cargo`, CMake disables the reader and the build
+continues without `.pkg`/`.fpkg` support; pass `-DKYTY_ENABLE_PKG=OFF` to disable it explicitly.
+The code that handles the game's GPU commands and pictures is compiled by a profile of real runs (`tools/pgo/kyty.profdata`):
+
+| Option | |
+|---|---|
+| `-DKYTY_PGO=USE` | the default: with the profile |
+| `-DKYTY_PGO=OFF` | without it: the same emulator, somewhat slower |
+| `-DKYTY_PGO=COUNT` | an emulator that counts, to make a new profile ([`tools/pgo/kyty-pgo`](tools/pgo/kyty-pgo)); slow, not one to use, and it says so at its start and in the Home menu |
+
+The profile was written by clang 23. Clang 21 cannot read it ("unsupported instrumentation profile format version"): with that, as with any other compiler, CMake says
+so and builds without the profile. That goes for the releases that this repository's CI builds, for its workflow takes the clang of Ubuntu 24.04.
+
 ## Native backend
 
 Code: [`src/graphics/native_gpu`](src/graphics/native_gpu).
@@ -717,7 +754,7 @@ Code: [`src/graphics/native_gpu`](src/graphics/native_gpu).
 - [Debugging GPU hangs](docs/native-gpu-hang-debugging.md)
 - [PS5 legacy GCN mode](docs/ps5-legacy-gcn-mode.md)
 - [`tools/bc250-native-probe`](tools/bc250-native-probe/README.md): hardware probes
-- [`tools/bc250-frame-diff`](tools/bc250-frame-diff/README.md): native and Vulkan frames compared
+- [`tools/bc250-frame-diff`](tools/bc250-frame-diff/README.md): reads the frames Kyty dumps
 
 ## License
 

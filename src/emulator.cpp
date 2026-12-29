@@ -1,6 +1,8 @@
 #include "emulator.h"
 
 #include "common/abi.h"
+#include "common/appOverlay.h"
+#include "common/archive.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -11,8 +13,10 @@
 #include "common/subsystems.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
+#include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/exitVideo.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/vrInput.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -26,6 +30,8 @@
 #include "loader/additionalContent.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
+#include "loader/vrSupport.h"
+#include "profileCounts.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -99,21 +105,101 @@ static void MountSandboxDirs() {
 			MountOrCreateDir("_Data/" + title_id, "/SYSTEM_ROOT/data");
 		}
 	}
+
+	// KYTY_DEVLOG=1 (off by default): /devlog/app, where a title built with its logs on writes them (PPSA07631, PPSA01341 name it), as the
+	// folder _DevLog/<TITLE_ID>, emptied at every start and bounded (FileSystem::MountDevLog). Without it the title's open fails, which some
+	// may not expect. Off because a title that finds the folder starts to write to it: disk traffic while the game streams.
+	if (const char* v = std::getenv("KYTY_DEVLOG"); v != nullptr && v[0] == '1') {
+		// The folder is deleted first: the ID must be a plain name.
+		const bool plain = std::ranges::all_of(title_id, [](char c) {
+			return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-';
+		});
+		const std::string folder = "_DevLog/" + title_id;
+		const bool        done   = plain && Libs::LibKernel::FileSystem::MountDevLog(folder);
+		Log::WriteToConsoleAndLog(done ? fmt::format("KYTY_DEVLOG: /devlog/app is {}, emptied, at most {} MiB written in this run\n", folder,
+		                                             Libs::LibKernel::FileSystem::DevLogMaxBytes >> 20u)
+		                               : fmt::format("KYTY_DEVLOG: no /devlog/app: {} cannot be used\n", folder));
+	}
 }
 
-static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
+// The app overlay (KYTY_APP0_OVERLAY, on by default, =0 turns it off): files in the folder <TITLE_ID>.overlay beside
+// the game's folder or archive are used at /app0 in place of the game's files of the same path, and files only there
+// are added (FileSystem::MountOverlay: scanned once, at most OverlayMaxEntries entries, read-only). The game itself
+// stays as dumped: a patched eboot.bin or module lies beside an archive made straight from the package instead of in
+// a repacked one. The loader takes eboot.bin and the modules through /app0, so it gets the overlay's too, and the
+// emulator's own reads of sce_sys (param.json, splash pictures, icon: Run below) take the overlay's file first.
+// Every file used is logged; a game without the folder gets no line unless the switch was set to 1.
+// Not covered: /hostapp; hiding a file the game has.
+static void MountAppOverlay(const std::filesystem::path& app0_dir, const std::filesystem::path& dir) {
+	const int mode = Common::AppOverlaySwitch();
+	if (mode == 0) {
+		return;
+	}
+	static constexpr auto tag = "App overlay (KYTY_APP0_OVERLAY=0 turns it off)";
+	if (dir.empty()) {
+		if (mode == 2) {
+			Log::WriteToConsoleAndLog(fmt::format("{}: not used: the game has no title ID\n", tag));
+		}
+		return;
+	}
+	(void)app0_dir;
+	const auto      text = Common::PathToString(dir);
+	std::error_code ec;
+	if (!std::filesystem::exists(dir, ec)) {
+		if (mode == 2) {
+			Log::WriteToConsoleAndLog(fmt::format("{}: {}: not used: no such folder\n", tag, text));
+		}
+		return;
+	}
+	const auto result = Libs::LibKernel::FileSystem::MountOverlay(dir, "/app0");
+	if (!result.applied) {
+		Log::WriteToConsoleAndLog(fmt::format("{}: {}: not used: {}\n", tag, text, result.error));
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("{}: {}: {} file{}\n", tag, text, result.files.size(),
+	                                      result.files.size() == 1 ? "" : "s"));
+	for (const auto& f: result.files) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("  {} /app0/{} ({} bytes)\n", f.replaces ? "replaces" : "adds    ", f.path, f.size));
+	}
+	for (const auto& s: result.skipped) {
+		Log::WriteToConsoleAndLog(fmt::format("  left out {}\n", s));
+	}
+}
+
+// Whether this start may have a headset. The executable the title was started with says it: a second one (LoadExec) goes
+// on with what the first had, and with the headset unplugged if it was.
+static void StartVr(const Config::ConfigOptions& cfg, const std::filesystem::path& title, bool second) {
+	Config::SetVrEnabled(Loader::VrForStart(cfg, title));
+	if (second && (cfg.vr_enabled || cfg.vr_if_supported)) {
+		Loader::SetTitleSupportsVr(Loader::SupportsVr(title).value_or(false));
+	}
+	if (Config::VrEnabled() && std::getenv(Libs::Vr::UnpluggedVariable) != nullptr) {
+		Libs::Vr::OpenXrSwitch(false);
+	}
+}
+
+static void Init(const RunOptions& options, const std::filesystem::path& param_json,
+                 const std::filesystem::path& sce_sys, const std::filesystem::path& overlay,
                  Common::Subsystems& subsystems) {
 	EXIT_IF(!Common::Thread::IsMainThread());
+
+	const auto& cfg   = options.config;
+	const bool second = !options.title_elf.empty();
+	const auto title  = Common::PathToGenericString(second ? options.title_elf : options.elf);
 
 	subsystems.Initialize<Config::Lifecycle>();
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
+	// (here: the controllers and the window ask below, long before the title is loaded)
+	StartVr(cfg, title.starts_with("/app0/") ? Common::AppFile(options.app0_dir, title.substr(6)) : Common::PathFromUtf8(title), second);
 
 	if (Common::File::IsFileExisting(param_json)) {
 		Loader::SystemContentLoadParamSfo(param_json);
 	}
+	NativeUpscaler::ReadTitleFiles();
 	if (cfg.splash_enabled) {
-		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
+		Libs::Graphics::InitializeSplashScreen(sce_sys, overlay);
 	}
 
 	// Initialization order is explicit; destruction is automatic and reversed.
@@ -168,9 +254,19 @@ void Run(const RunOptions& options) {
 		EXIT("ELF is required\n");
 	}
 
-	const auto         param_json = options.app0_dir / "sce_sys" / "param.json";
+	// The game's own param.json names the overlay folder; the overlay's param.json, pictures and icon then win.
+	const auto sce_sys    = options.app0_dir / "sce_sys";
+	const auto overlay    = Common::AppOverlayForGame(options.app0_dir);
+	auto       param_json = sce_sys / "param.json";
+	if (const auto over = Common::AppOverlayFile(overlay, "sce_sys/param.json"); !over.empty()) {
+		param_json = over;
+	}
 	Common::Subsystems subsystems(true);
-	Init(options.config, param_json, subsystems);
+	Init(options, param_json, sce_sys, overlay, subsystems);
+	if (!overlay.empty()) {
+		const auto over = Common::AppOverlayFile(overlay, "sce_sys/icon0.png");
+		Loader::SystemContentSetIconPath(over.empty() ? sce_sys / "icon0.png" : over);
+	}
 
 	PrintSystemInfo();
 	std::string title_id;
@@ -185,6 +281,10 @@ void Run(const RunOptions& options) {
 	if (!title_id.empty()) {
 		Log::WriteToConsoleAndLog(fmt::format("Title ID: {}\n", title_id));
 	}
+	if (ProfileCounts::kCounts) {
+		Log::WriteToConsoleAndLog("This emulator " KYTY_PROFILE_COUNTS_MARK "\n");
+	}
+	ProfileCounts::Start(title_id);
 
 	int ok = atexit(KytyClose);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
@@ -196,6 +296,7 @@ void Run(const RunOptions& options) {
 	// /hostapp mounts the same folder writable.
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
+	MountAppOverlay(options.app0_dir, overlay);
 
 	// Homebrew installed under data/homebrew/<title> can read shared assets from /data.
 	const auto homebrew = options.app0_dir.parent_path();

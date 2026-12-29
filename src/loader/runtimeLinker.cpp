@@ -10,15 +10,15 @@
 #include "loader/demonsScreamRecovery.h"
 #include "common/logging/log.h"
 #include "common/platform/sysDbg.h"
+#include "graphics/picture/control/fallbackStore.h"
+#include "graphics/picture/control/imageOptionsCatalog.h"
 #include "common/profiler.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
-#include "graphics/host_gpu/pageManager.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeBlackbox.h"
-#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -29,15 +29,25 @@
 #include "loader/jit.h"
 #include "loader/addressProbe.h"
 #include "loader/liveRenderScale.h"
+#include "loader/padGlyphs.h"
 #include "loader/renderResolution.h"
 #include "loader/renderDrsBounds.h"
 #include "loader/renderFixedTier.h"
 #include "loader/renderModeTable.h"
 #include "loader/renderStepTable.h"
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
+#include "loader/pssrUnlockInstall.h" // KYTY_PSSR_BASE: PSSR on the base console (PPSA38500 01.002.001)
+#endif
+#include "loader/selfStop.h"
 #include "loader/symbolDatabase.h"
+#include "loader/systemContent.h"
+#include "loader/timeStep.h"
 #include "loader/x64InstructionEmulator.h"
+#include "loader/vrSupport.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -47,6 +57,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
@@ -60,6 +71,7 @@
 #include <mach/mach_vm.h>
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #include <asm/prctl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -107,7 +119,28 @@ alignas(8) volatile uint64_t g_live_scale = 0;
 // The setter's float in this executable as shipped: 2560x1440 at the 4K output, as on a PS5 (title-defaults README).
 constexpr float kLivePs5Scale = 0.6666667f;
 
-constexpr uint64_t kLiveSetter = 0x62eadc0, kLiveFlagFn = 0x852f9a0, kLiveFlag = 0xe3bdd40, kLiveSize = 0xd6fabb0;
+// The addresses above and below are 01.002.001's; each executable version has its own set, taken by APP_VER and then
+// checked by the bytes as before (a version not listed is checked against the first set and refused by its bytes).
+// 01.003.001's were found from 01.002.001's by the surrounding instructions (2026-12-22): the setter, the flag's
+// function and the frame check are the same instructions, displacements aside.
+struct LiveSites {
+	const char* app_ver;
+	uint64_t    setter, flag_fn, flag, size;
+	uint64_t    frame_check; // the flag's compare is at +6, the release at +0xf, the deferred path at +0x23
+};
+constexpr LiveSites kLiveSites[] = {
+    {"01.002.001", 0x62eadc0, 0x852f9a0, 0xe3bdd40, 0xd6fabb0, 0x8bd27a5},
+    {"01.003.001", 0x61f98e0, 0x84a42e0, 0xe2da3c0, 0xd6164f0, 0x8b3e795},
+};
+const LiveSites* g_live_sites = &kLiveSites[0]; // set once in LiveRenderScaleSetup, before the threads start
+// The render loop's (0x8bd0fc0) frame check: "test r14b, 1; jne +0x1d; cmp byte [reset flag], 0; jne +0x14" at
+// RVA 0x8bd27a5, followed by the release of the game thread's next frame (a semaphore signal at 0x8bd27c1) and, when
+// the flag is set, the reset at 0x8bd2966 with that release deferred until after it. The game sets the flag before this
+// check; set from another thread after it, the reset runs while the next frame's workers are already running and
+// they fault on the allocator's per-thread table the reset tears down (pc 0x11f1d06, address 0xff8).
+// So Kyty never sets it from a thread of its own: without the frame check there is no change during play.
+constexpr uint64_t kLiveFrameRelease = LiveRenderScale::kFrameCheckBytes, kLiveFrameDeferred = 0x23; // from the frame check
+volatile uint8_t* g_live_pending = nullptr; // in the stub's page: a request the render loop turns into the reset flag; null: no changes during play
 
 std::mutex              g_live_mutex;
 std::condition_variable g_live_cv;
@@ -117,6 +150,78 @@ float                   g_live_game    = 0.0f; // the setter's own at start (the
 float                   g_live_target  = 0.0f; // the last request
 float                   g_live_applied = 0.0f; // the last one stored with a reset asked for
 bool                    g_live_busy    = false;
+bool                    g_live_pssr    = false; // KYTY_PSSR_LIVE: the scale is PssrUnlock::g_scale (set once at setup)
+
+// KYTY_LIVE_RENDER_SCALE_SYNC (on with the live render scale; 0: off, a change waits for the next start): the frame check
+// above jumps to a stub that, on the render loop's own thread, turns Kyty's pending request into the reset flag right before
+// the game reads it, so the game defers the next frame and resets as for its own requests.
+// The check's 15 bytes are replaced only when they are the ones expected here; the stub's page (one, never freed) is
+// Kyty's. False: the game is as it was.
+bool LiveInstallFrameCheck(uint64_t base) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+	const char* v = std::getenv("KYTY_LIVE_RENDER_SCALE_SYNC");
+	if (v != nullptr && std::strcmp(v, "0") == 0) {
+		::printf("live render scale: KYTY_LIVE_RENDER_SCALE_SYNC=0: a change waits for the next start\n");
+		return false;
+	}
+	auto* site = reinterpret_cast<uint8_t*>(base + g_live_sites->frame_check);
+	if (!LiveRenderScale::IsFrameCheck(site, base + g_live_sites->frame_check, base + g_live_sites->flag)) {
+		::printf("live render scale: the render loop's frame check is not the expected one: a change waits for the next start\n");
+		return false;
+	}
+	void* page = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (page == MAP_FAILED) {
+		::printf("live render scale: no page for the frame-check stub: a change waits for the next start\n");
+		return false;
+	}
+	auto*          c    = static_cast<uint8_t*>(page);
+	size_t         n    = 0;
+	const uint64_t flag = base + g_live_sites->flag;
+	const auto     put  = [&](std::initializer_list<uint8_t> b) { for (auto x: b) c[n++] = x; };
+	const auto     u64  = [&](uint64_t x) { std::memcpy(c + n, &x, 8); n += 8; };
+	const auto     rel8 = [&](size_t at) { c[at] = static_cast<uint8_t>(n - (at + 1)); }; // forward jcc rel8 to here
+	const auto     jabs = [&](uint64_t to) { put({0xff, 0x25, 0, 0, 0, 0}); u64(to); };     // jmp [rip+0]; dq to
+	constexpr size_t kPending = 0x800;
+	put({0x41, 0xf6, 0xc6, 0x01}); // test r14b, 1
+	put({0x75, 0});                // jne deferred
+	const size_t j_def1 = n - 1;
+	put({0x80, 0x3d}); // cmp byte [rip+pending], 0
+	{ const int32_t d = static_cast<int32_t>(kPending - (n + 5)); std::memcpy(c + n, &d, 4); n += 4; }
+	put({0x00});
+	put({0x74, 0}); // je check
+	const size_t j_chk = n - 1;
+	put({0xc6, 0x05}); // mov byte [rip+pending], 0
+	{ const int32_t d = static_cast<int32_t>(kPending - (n + 5)); std::memcpy(c + n, &d, 4); n += 4; }
+	put({0x00});
+	put({0x51, 0x48, 0xb9}); u64(flag); // push rcx; mov rcx, flag
+	put({0xc6, 0x01, 0x01, 0x59});      // mov byte [rcx], 1; pop rcx
+	rel8(j_chk);
+	put({0x51, 0x48, 0xb9}); u64(flag); // check: push rcx; mov rcx, flag
+	put({0x80, 0x39, 0x00, 0x59});      // cmp byte [rcx], 0; pop rcx (flags kept)
+	put({0x75, 0});                     // jne deferred
+	const size_t j_def2 = n - 1;
+	jabs(base + g_live_sites->frame_check + kLiveFrameRelease); // flag clear: the game releases the next frame as before
+	rel8(j_def1);
+	rel8(j_def2);
+	jabs(base + g_live_sites->frame_check + kLiveFrameDeferred); // deferred: the game resets, then releases
+	EXIT_IF(n > kPending);
+	g_live_pending = c + kPending;
+	*g_live_pending = 0;
+	Common::VirtualMemory::FlushInstructionCache(reinterpret_cast<uint64_t>(c), n);
+	uint8_t jmp[LiveRenderScale::kFrameCheckBytes] {0xff, 0x25, 0, 0, 0, 0};
+	const uint64_t to = reinterpret_cast<uint64_t>(c);
+	std::memcpy(jmp + 6, &to, 8);
+	jmp[14] = 0xcc;
+	std::memcpy(site, jmp, sizeof(jmp));
+	Common::VirtualMemory::FlushInstructionCache(base + g_live_sites->frame_check, sizeof(jmp));
+	::printf("live render scale: the render loop's frame check at 0x%llx takes requests (stub 0x%llx)\n",
+	         static_cast<unsigned long long>(base + g_live_sites->frame_check), static_cast<unsigned long long>(to));
+	return true;
+#else
+	(void)base;
+	return false;
+#endif
+}
 
 uint64_t LiveScalePair(float s) {
 	uint32_t b = 0;
@@ -125,8 +230,8 @@ uint64_t LiveScalePair(float s) {
 }
 
 void LiveScaleWorker(uint64_t base) {
-	auto*      flag = reinterpret_cast<volatile uint8_t*>(base + kLiveFlag);
-	auto*      size = reinterpret_cast<volatile uint32_t*>(base + kLiveSize);
+	const auto* flag = reinterpret_cast<const volatile uint8_t*>(base + g_live_sites->flag);
+	auto*      size = reinterpret_cast<volatile uint32_t*>(base + g_live_sites->size);
 	const auto wait_clear = [flag] {
 		const auto set = std::chrono::steady_clock::now();
 		while (*flag != 0 && std::chrono::steady_clock::now() - set < std::chrono::seconds(10)) {
@@ -146,9 +251,24 @@ void LiveScaleWorker(uint64_t base) {
 		}
 		wait_clear(); // a reset the title asked for itself runs first
 		const uint32_t w0 = size[0], h0 = size[1];
-		g_live_scale      = LiveScalePair(s);
-		*flag             = 1;
-		::printf("live render scale: scale %.7f, reset requested (render size %ux%u)\n", s, w0, h0);
+		if (g_live_pssr) {
+			const auto*    ps = PssrUnlock::Active();
+			const uint32_t h  = PssrUnlock::SetLiveHeight(static_cast<uint32_t>(std::lround(s * static_cast<float>(ps->title->output_h))));
+			::printf("live render scale: PSSR path, scale %.7f asks for %u lines (the path's range %u..%u)\n", s, h,
+			         ps->title->min_render_h, ps->title->max_render_h);
+		} else {
+			g_live_scale = LiveScalePair(s);
+		}
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		*g_live_pending = 1;
+		::printf("live render scale: scale %.7f, reset requested at the frame check (render size %ux%u)\n", s, w0, h0);
+		std::fflush(stdout);
+		const auto set = std::chrono::steady_clock::now();
+		while (*g_live_pending != 0 && std::chrono::steady_clock::now() - set < std::chrono::seconds(10)) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		::printf("live render scale: request %s after %.0f ms\n", *g_live_pending == 0 ? "taken by the frame check" : "still pending",
+		         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - set).count());
 		std::fflush(stdout);
 		const double ms = wait_clear();
 		std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -161,6 +281,30 @@ void LiveScaleWorker(uint64_t base) {
 void LiveRenderScaleSetup(const Program* program) {
 	const char* v = std::getenv("KYTY_LIVE_RENDER_SCALE");
 	if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0 || program == nullptr) return;
+#if defined(__linux__) && defined(__x86_64__)
+	// The base-console PSSR path has its own render-scale load (pssrUnlock.h ScaleLoad, read by the PSSR object's render
+	// method at each reset); the TAA scaler's setter is not used there. KYTY_PSSR_LIVE (on by default since 2026-12-18;
+	// unset, empty or 1: on; any other value, 0 included: off): the requests change that load's scale and ask for the
+	// same reset.
+	// (an entry whose title sets its own render size, PPSA07631: its dynamic resolution and the Render resolution rows'
+	// backend own the size; no live scale here)
+	if (PssrUnlock::Enabled() && !PssrUnlock::OwnsScale()) {
+		::printf("live render scale: off, the base-console PSSR path uses the title's own dynamic resolution\n");
+		return;
+	}
+	const bool pssr = PssrUnlock::Enabled();
+	if (pssr) {
+		const char* pl = std::getenv("KYTY_PSSR_LIVE");
+		if (pl != nullptr && *pl != '\0' && std::strcmp(pl, "1") != 0) {
+			::printf("live render scale: KYTY_PSSR_LIVE=%s: off, the base-console PSSR path (KYTY_PSSR_BASE) sets the "
+			         "render size at start\n",
+			         pl);
+			return;
+		}
+	}
+#else
+	const bool pssr = false;
+#endif
 	std::vector<std::pair<double, float>> steps;
 	char*       end  = nullptr;
 	const bool  menu = std::strncmp(v, "menu", 4) == 0;
@@ -180,38 +324,46 @@ void LiveRenderScaleSetup(const Program* program) {
 		::printf("live render scale: KYTY_LIVE_RENDER_SCALE=%s not understood, off\n", v);
 		return;
 	}
-	const uint64_t base   = program->base_vaddr;
-	auto*          setter = reinterpret_cast<uint8_t*>(base + kLiveSetter);
+	const uint64_t base = program->base_vaddr;
+	if (std::string app_ver; SystemContentParamSfoGetString("APP_VER", &app_ver)) {
+		for (const auto& sites: kLiveSites) {
+			if (app_ver == sites.app_ver) g_live_sites = &sites;
+		}
+	}
+	auto* setter = reinterpret_cast<uint8_t*>(base + g_live_sites->setter);
 	// vbroadcastss xmm0, [rip+disp32]; vmovlps [rdi+0x90], xmm0; ret (any disp32), or mov eax, imm32; mov [rdi+0x90], eax;
 	// mov [rdi+0x94], eax; ret
 	static const uint8_t kLoadHead[5]    = {0xc4, 0xe2, 0x79, 0x18, 0x05};
 	static const uint8_t kLoadTail[9]    = {0xc5, 0xf8, 0x13, 0x87, 0x90, 0x00, 0x00, 0x00, 0xc3};
 	static const uint8_t kPresetTail[13] = {0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0x89, 0x87, 0x94, 0x00, 0x00, 0x00, 0xc3};
-	const auto*          flag_fn         = reinterpret_cast<const uint8_t*>(base + kLiveFlagFn);
+	const auto*          flag_fn         = reinterpret_cast<const uint8_t*>(base + g_live_sites->flag_fn);
 	int32_t              rel             = 0;
 	std::memcpy(&rel, flag_fn + 2, 4);
 	const bool load      = std::memcmp(setter, kLoadHead, 5) == 0 && std::memcmp(setter + 5 + 4, kLoadTail, 9) == 0;
 	const bool imm       = setter[0] == 0xb8 && std::memcmp(setter + 5, kPresetTail, 13) == 0;
-	const bool setter_ok = load || imm;
+	const bool setter_ok = load || imm || pssr; // (the setter is not touched on the PSSR path)
 	const bool flag_ok   = flag_fn[0] == 0xc6 && flag_fn[1] == 0x05 && flag_fn[6] == 0x01 && flag_fn[7] == 0xc3 &&
-	                     base + kLiveFlagFn + 7 + static_cast<int64_t>(rel) == base + kLiveFlag;
+	                     base + g_live_sites->flag_fn + 7 + static_cast<int64_t>(rel) == base + g_live_sites->flag;
 	if (!setter_ok || !flag_ok) {
 		::printf("live render scale: this executable is not the one it was found in (setter %d, reset flag %d), off\n",
 		         setter_ok ? 1 : 0, flag_ok ? 1 : 0);
 		return;
 	}
 	float game = s0;
-	if (menu) { // the scale the setter stores now: the game's own or the render preset's
+	if (pssr) { // the PSSR path's scale at start (the player's render choice, set by the installer)
+		s0   = std::bit_cast<float>(__atomic_load_n(reinterpret_cast<const uint32_t*>(&PssrUnlock::g_scale), __ATOMIC_ACQUIRE));
+		game = s0;
+	} else if (menu) { // the scale the setter stores now: the game's own or the render preset's
 		int32_t disp = 0;
 		std::memcpy(&disp, setter + 5, 4);
-		std::memcpy(&s0, load ? reinterpret_cast<const uint8_t*>(base + kLiveSetter + 9 + static_cast<int64_t>(disp)) : setter + 1, 4);
+		std::memcpy(&s0, load ? reinterpret_cast<const uint8_t*>(base + g_live_sites->setter + 9 + static_cast<int64_t>(disp)) : setter + 1, 4);
 		if (!(s0 >= 0.2f && s0 <= 1.0f)) {
 			::printf("live render scale: the game's scale %.7f is outside [0.2, 1], off\n", s0);
 			return;
 		}
 		game = s0;
 		// The Render resolution rows' choice for this start (KYTY_RENDER_RESOLUTION from the menu file), with the game's
-		// own TAA only: an HLX or FSR 3.1 (Kyty) start sizes its upscaler for the render preset ("auto" switches to HLX).
+		// own TAA only: an HLX or FSR 3.1.4 (Kyty) start sizes its upscaler for the render preset ("auto" switches to HLX).
 		const char* rr = std::getenv("KYTY_RENDER_RESOLUTION");
 		const auto  c  = RenderResolution::Parse(rr);
 		if (c.kind == RenderResolution::Kind::Scale || c.kind == RenderResolution::Kind::Fixed) {
@@ -226,25 +378,53 @@ void LiveRenderScaleSetup(const Program* program) {
 			}
 			::printf("render resolution: KYTY_RENDER_RESOLUTION=%s: %s (the game's scale %.7f, up to %.7f, output %d lines)\n", rr,
 			         taa ? "applied at start" : "not applied: the start's upscaler is not the game's TAA", game, top, out);
+			// With a Kyty upscaler the render size is its startup preset's (the run script picks the preset nearest the
+			// choice: G39): said when it is not the size asked (gaps.md G47 B5).
+			const char* pre = std::getenv("KYTY_UPSCALE_PRESET");
+			int         ph  = 0;
+			for (const auto& e: Picture::Control::Catalog::kPresetHeights) {
+				if (pre != nullptr && std::strcmp(pre, e.preset) == 0) ph = e.height;
+			}
+			// A Scale the preset matches is no fallback: Scale is a percent of the PS5's own size here, not of the patched
+			// setter (gaps.md G61; Scale 50 % = 720p = ultra_performance).
+			const char*  patch = std::getenv("KYTY_RENDER_PRESET_PATCH");
+			const double base  = RenderResolution::BaseScale(game, kLivePs5Scale, patch != nullptr && *patch != '\0');
+			const int    want  = c.kind == RenderResolution::Kind::Fixed ? c.value : RenderResolution::HeightOf(RenderResolution::ScaleFor(c, base, top, out), out);
+			if (!taa && want != ph) {
+				const std::string asked = c.kind == RenderResolution::Kind::Fixed ? std::to_string(c.value) + "p" : "Scale " + std::to_string(c.value) + " %";
+				::printf("render resolution: the start's render preset is %s (%d lines), %s was asked for\n", pre != nullptr ? pre : "not set", ph, asked.c_str());
+				Picture::Control::ReportFallback("render", asked, ph > 0 ? std::to_string(ph) + "p" : "the upscaler's own size",
+				                                 "with a Kyty upscaler the game starts only at sizes Kyty has for it");
+			}
 		}
 	}
 	g_live_scale         = LiveScalePair(s0);
-	const uint64_t where = reinterpret_cast<uint64_t>(&g_live_scale);
-	uint8_t        code[18] {0x48, 0xa1}; // mov rax, [moffs64]
-	std::memcpy(code + 2, &where, 8);
-	const uint8_t store[8] = {0x48, 0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0xc3}; // mov [rdi+0x90], rax; ret
-	std::memcpy(code + 10, store, 8);
-	std::memcpy(setter, code, 18);
-	Common::VirtualMemory::FlushInstructionCache(base + kLiveSetter, 18);
+	const uint64_t where = pssr ? reinterpret_cast<uint64_t>(&PssrUnlock::g_scale) : reinterpret_cast<uint64_t>(&g_live_scale);
+	if (!pssr) {
+		uint8_t code[18] {0x48, 0xa1}; // mov rax, [moffs64]
+		std::memcpy(code + 2, &where, 8);
+		const uint8_t store[8] = {0x48, 0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0xc3}; // mov [rdi+0x90], rax; ret
+		std::memcpy(code + 10, store, 8);
+		std::memcpy(setter, code, 18);
+		Common::VirtualMemory::FlushInstructionCache(base + g_live_sites->setter, 18);
+	}
+	const bool changes = LiveInstallFrameCheck(base);
 	{
 		std::scoped_lock lock(g_live_mutex);
+		g_live_pssr  = pssr;
 		g_live_base  = base;
 		g_live_game  = game;
 		g_live_start = g_live_target = g_live_applied = s0;
 	}
-	::printf("live render scale: setter at 0x%llx reads 0x%llx, scale %.7f at start%s, %zu step(s)\n",
-	         static_cast<unsigned long long>(base + kLiveSetter), static_cast<unsigned long long>(where), s0,
+	::printf("live render scale: %s at 0x%llx reads 0x%llx, scale %.7f at start%s, %zu step(s)\n",
+	         pssr ? "the PSSR render method (KYTY_PSSR_LIVE)" : "setter",
+	         static_cast<unsigned long long>(pssr ? base + PssrUnlock::Active()->title->scale_site : base + g_live_sites->setter),
+	         static_cast<unsigned long long>(where), s0,
 	         menu ? " (the game's; live render scale: menu row on)" : "", steps.size());
+	if (!changes) {
+		if (!steps.empty()) ::printf("live render scale: the %zu step(s) of KYTY_LIVE_RENDER_SCALE are not taken\n", steps.size());
+		return;
+	}
 	std::thread(LiveScaleWorker, base).detach();
 	if (steps.empty()) return;
 	std::thread([steps] {
@@ -289,16 +469,40 @@ bool Busy() {
 	std::scoped_lock lock(g_live_mutex);
 	return g_live_busy || g_live_target != g_live_applied;
 }
+bool Changes() {
+	std::scoped_lock lock(g_live_mutex); // (g_live_pending: set before g_live_base, under it, and never again)
+	return g_live_base != 0 && g_live_pending != nullptr;
+}
 std::pair<uint32_t, uint32_t> RenderSize() {
 	std::scoped_lock lock(g_live_mutex);
 	if (g_live_base == 0) return {0, 0};
-	const auto* size = reinterpret_cast<const volatile uint32_t*>(g_live_base + kLiveSize);
+	const auto* size = reinterpret_cast<const volatile uint32_t*>(g_live_base + g_live_sites->size);
 	return {size[0], size[1]};
+}
+bool Pssr() {
+	std::scoped_lock lock(g_live_mutex);
+	return g_live_base != 0 && g_live_pssr;
+}
+// The title takes output * scale and drops the fraction: a scale a hair under a whole size (0.3333333 for a third: the
+// float is 0.33333331) gave 1279x719, a size no upscaler preset has. Such a scale is raised by the few float steps that
+// reach the whole size it means, on both axes of both outputs; a scale that means a fraction stays as it is.
+float SnapScale(float scale) {
+	for (int i = 0; i < 16; i++) {
+		bool under = false;
+		for (const float axis: {3840.0f, 2160.0f, 1920.0f, 1080.0f}) {
+			const float px = axis * scale;
+			under = under || (std::ceil(px) - px > 0.0f && std::ceil(px) - px < 0.02f);
+		}
+		if (!under) break;
+		scale = std::nextafter(scale, 2.0f);
+	}
+	return scale;
 }
 void Request(float scale) {
 	{
 		std::scoped_lock lock(g_live_mutex);
-		if (g_live_base == 0 || !(scale >= 0.2f && scale <= 1.0f)) return;
+		if (g_live_base == 0 || g_live_pending == nullptr || !(scale >= 0.2f && scale <= 1.0f)) return;
+		scale = std::min(SnapScale(scale), 1.0f);
 		g_live_target = scale;
 	}
 	g_live_cv.notify_one();
@@ -311,8 +515,10 @@ float Ps5Scale() { return 0.0f; }
 float MaxScale() { return 0.0f; }
 float Scale() { return 0.0f; }
 bool Busy() { return false; }
+bool Changes() { return false; }
 std::pair<uint32_t, uint32_t> RenderSize() { return {0, 0}; }
 void Request(float /*scale*/) {}
+bool Pssr() { return false; }
 #endif
 } // namespace LiveRenderScale
 
@@ -454,6 +660,21 @@ static uint64_t RegisterStubbedImport(uint32_t index, const Program* program,
 static thread_local uint64_t t_unresolved_stub_calls = 0;
 
 void (*g_reference_fault_hook)(uint64_t pc, uint64_t address) = nullptr;
+
+static std::atomic<bool> g_title_uses_headset {false};
+static std::atomic<int>  g_title_supports_vr {-1}; // (not known yet)
+
+bool TitleSupportsVr() {
+	return g_title_supports_vr.load(std::memory_order_relaxed) == 1;
+}
+
+void SetTitleSupportsVr(bool supports) {
+	g_title_supports_vr.store(supports ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool TitleUsesHeadset() {
+	return g_title_uses_headset.load(std::memory_order_relaxed);
+}
 
 uint64_t UnresolvedImportStubCalls() {
 	return t_unresolved_stub_calls;
@@ -954,6 +1175,39 @@ static bool SetGuestThreadPointer(const Common::HostException::ExceptionInfo& in
 }
 #endif
 
+static bool InMainProgram(uint64_t addr) {
+	const auto* main_program = g_tls_main_program;
+	return main_program != nullptr && addr >= main_program->base_vaddr &&
+	       addr < main_program->base_vaddr + main_program->base_size_aligned;
+}
+
+// The title's own `mov [0], <number>` (loader/selfStop.h) at a write fault on address 0. A library of the host may crash itself in the same
+// way, so the code must not belong to one; where that cannot be asked, only the title's main program counts.
+static std::optional<SelfStop::Store> SelfStopAt(const Common::HostException::ExceptionInfo& info) {
+	if (info.type != Common::HostException::ExceptionType::AccessViolation || info.access_violation_vaddr != 0 ||
+	    info.access_violation_type != Common::HostException::AccessViolationType::Write) {
+		return std::nullopt;
+	}
+	if (!InMainProgram(info.exception_address)) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+		Dl_info dl {};
+		if (dladdr(reinterpret_cast<void*>(info.exception_address), &dl) != 0) {
+			return std::nullopt;
+		}
+#else
+		return std::nullopt;
+#endif
+	}
+	// Byte by byte: the instruction may be the last one of its mapping.
+	uint8_t code[SelfStop::CODE_BYTES];
+	size_t  size = 0;
+	while (size < sizeof(code) && IsReadableRange(info.exception_address + size, 1)) {
+		code[size] = *reinterpret_cast<const uint8_t*>(info.exception_address + size);
+		size++;
+	}
+	return SelfStop::DecodeStore({code, size});
+}
+
 static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && defined(__x86_64__)
@@ -978,7 +1232,7 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 	    info->type == Common::HostException::ExceptionType::AccessViolation &&
 	    info->trap_number == 13;
 
-	// `int 0x41` (cd 41) is how some PS5 titles raise a fatal assert. User mode
+	// `int 0x41` (cd 41) is how some PS5 titles (RAGE's among them) raise a fatal assert. User mode
 	// reaches the kernel-only vector as #GP with error code (0x41 << 3) | 2 = 0x20a.
 	const bool guest_int41 = general_protection && IsReadableRange(info->exception_address, 2) &&
 	                         reinterpret_cast<const uint8_t*>(info->exception_address)[0] == 0xcd &&
@@ -1008,12 +1262,6 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		}
 #endif
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
-			return true;
-		}
-		if (const auto length =
-		        Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(info->exception_address)) {
-			Loader::X64InstructionEmulator::SkipLoad(info->native_context, length);
 			return true;
 		}
 		// A guest range briefly unmapped while the emulator replaced its mapping: wait until it
@@ -1053,6 +1301,16 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			            ": the title stopped itself; this is not an emulator memory fault\n",
 			            info->exception_address);
 		}
+		if (const auto store = SelfStopAt(*info)) {
+			char where[48] = "";
+			if (InMainProgram(info->exception_address)) {
+				std::snprintf(where, sizeof(where), " (eboot+0x%" PRIx64 ")",
+				              info->exception_address - g_tls_main_program->base_vaddr);
+			}
+			std::printf("guest fatal assert (store of 0x%" PRIx64 " to address 0%s) at pc 0x%016" PRIx64
+			            "%s: the title stopped itself; this is not an emulator memory fault\n",
+			            store->value, store->then_int_41 ? ", then int 0x41" : "", info->exception_address, where);
+		}
 		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
@@ -1082,14 +1340,12 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			void*       guest_frames[32];
 			const int   depth        = WalkGuestStack(info->rbp, info->rsp, guest_frames,
 			                                          static_cast<int>(std::size(guest_frames)));
-			const auto* main_program = g_tls_main_program;
 			std::printf("guest frames (rbp chain, %d):\n", depth);
 			for (int i = 0; i < depth; i++) {
 				const auto addr = reinterpret_cast<uint64_t>(guest_frames[i]);
-				if (main_program != nullptr && addr >= main_program->base_vaddr &&
-				    addr < main_program->base_vaddr + main_program->base_size_aligned) {
+				if (InMainProgram(addr)) {
 					std::printf("  [%2d] %016" PRIx64 " eboot+0x%" PRIx64 "\n", i, addr,
-					            addr - main_program->base_vaddr);
+					            addr - g_tls_main_program->base_vaddr);
 				} else {
 					std::printf("  [%2d] %016" PRIx64 "\n", i, addr);
 				}
@@ -1118,9 +1374,13 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 #endif
 		std::fflush(stdout);
 	}
+	char where[48] = ""; // (the run script shows it to the player)
+	if (InMainProgram(info->exception_address)) {
+		std::snprintf(where, sizeof(where), " (eboot+0x%" PRIx64 ")", info->exception_address - g_tls_main_program->base_vaddr);
+	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
-	     " access=%u address=0x%016" PRIx64 "\n",
-	     static_cast<unsigned>(info->type), info->native_code, info->exception_address,
+	     "%s access=%u address=0x%016" PRIx64 "\n",
+	     static_cast<unsigned>(info->type), info->native_code, info->exception_address, where,
 	     static_cast<unsigned>(info->access_violation_type), info->access_violation_vaddr);
 }
 
@@ -1148,9 +1408,10 @@ static void GetDynDataOs(Elf64* elf, T* out, Elf64_Sxword tag) {
 }
 
 template <class T>
-static void GetDynData(Elf64* elf, uint64_t base_vaddr, T* out, Elf64_Sxword tag) {
-	if (const auto* dyn = elf->GetDynValue(tag); dyn != nullptr) {
-		*out = reinterpret_cast<T>(base_vaddr + dyn->d_un.d_ptr);
+static void GetDynData(Program* program, T* out, Elf64_Sxword tag) {
+	if (const auto* dyn = program->elf->GetDynValue(tag); dyn != nullptr) {
+		auto* kept = program->link_tables.At(dyn->d_un.d_ptr);
+		*out       = kept != nullptr ? reinterpret_cast<T>(kept) : reinterpret_cast<T>(program->base_vaddr + dyn->d_un.d_ptr);
 	}
 }
 
@@ -1813,6 +2074,14 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		}
 		GamePatch::Clear(); // these writes are all within the module; no live cheats or code caves to retain
 	}
+#if defined(__linux__) && defined(__x86_64__)
+	// KYTY_PSSR_BASE=1: before any other change to the code it checks (a render preset patch comes first and is checked
+	// against); refuses with a logged reason and leaves the title as it is, stops only on a failed flush after writing.
+	if (!PssrUnlock::Install(m_programs.empty() ? nullptr : m_programs.front())) {
+		EXIT("PSSR base-console path: instruction cache flush failed after the code was changed\n");
+	}
+	PssrUnlock::g_answered.store(true, std::memory_order_release);
+#endif
 	LiveRenderScaleSetup(m_programs.empty() ? nullptr : m_programs.front()); // KYTY_LIVE_RENDER_SCALE ("menu" in PPSA38500's title defaults)
 	if (!m_programs.empty()) { // Wolverine 01.001.005's Render resolution rows (renderStepTable.cpp; checks its bytes)
 		RenderStepTable::Setup(m_programs.front()->base_vaddr, m_programs.front()->base_size);
@@ -1824,6 +2093,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		RenderFixedTier::Setup(m_programs.front()->base_vaddr, m_programs.front()->base_size);
 	}
 #endif
+	TimeStep::Setup(m_programs.empty() ? nullptr : m_programs.front()); // KYTY_REAL_TIME_STEP; before the player's patches, which may change the bytes it looks for
 	AddressProbe::Setup(m_programs.empty() ? nullptr : m_programs.front()); // KYTY_PROBE / KYTY_POKE, diagnosis only
 
 	if (!game_patch.empty()) {
@@ -1832,8 +2102,13 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 			EXIT("Failed to apply game cheat\n");
 		}
 	}
-	// GTA VI graphics settings: off unless KYTY_GRAPHICS_SETTINGS names a file (loader/graphicsSettings.h).
+	// PPSA38500 graphics settings: off unless KYTY_GRAPHICS_SETTINGS names a file (loader/graphicsSettings.h).
 	GraphicsSettings::Initialize(m_programs.empty() ? nullptr : m_programs.front());
+	// KYTY_PAD_GLYPHS (off by default; PPSA38500 01.002.001 and 01.003.001, checks its bytes): the controller-glyph switch's prompt
+	// archive, signature skip and platform tag, after the user's game patches and before the game runs
+	if (!m_programs.empty()) {
+		PadGlyphs::Setup(m_programs.front()->base_vaddr, m_programs.front()->base_size);
+	}
 	Common::WriteFpEnv(Common::GuestFpEnv);
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
 		StartModule(libc, 0, nullptr, nullptr);
@@ -1865,6 +2140,7 @@ void RuntimeLinker::Clear() {
 
 	Common::LockGuard lock(m_mutex);
 	GraphicsSettings::Clear();
+	TimeStep::Clear();
 	GamePatch::Clear();
 
 	for (auto* p: m_programs) {
@@ -2273,6 +2549,36 @@ void RuntimeLinker::DeleteTls(Program* program, int thread_id) {
 
 constexpr uint64_t GUEST_PAGE_SIZE = 0x4000;
 
+// Whether segment `n` holds link tables alone: no access right at all, and nothing in it that a title or the loader reads in the title's memory.
+static bool HoldsLinkTablesAlone(const Elf64_Ehdr* ehdr, const Elf64_Phdr* phdr, Elf64_Half n) {
+	const auto& s = phdr[n];
+	if (s.p_type != PT_LOAD || s.p_flags != 0) {
+		return false;
+	}
+	for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+		const auto& o = phdr[i];
+		if (i != n && o.p_type != PT_DYNAMIC && o.p_memsz != 0 && o.p_vaddr < s.p_vaddr + s.p_memsz && s.p_vaddr < o.p_vaddr + o.p_memsz &&
+		    (o.p_type == PT_LOAD || o.p_type == PT_OS_RELRO || o.p_type == PT_TLS || o.p_type == PT_OS_PROCPARAM || o.p_type == PT_GNU_EH_FRAME)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// A module's link tables stay in the loader's memory (loader/linkTables.h). KYTY_LINK_TABLES_APART=0 (read once): they are copied into the title's
+// memory, over the rest of its last writable page.
+static bool LinkTablesApart() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LINK_TABLES_APART");
+		const bool  o = v == nullptr || std::strcmp(v, "0") != 0;
+		if (!o) {
+			std::fprintf(stderr, "loader: KYTY_LINK_TABLES_APART=0: link tables are copied into the title's memory\n");
+		}
+		return o;
+	}();
+	return on;
+}
+
 static uint64_t CalcBaseSize(const Elf64_Ehdr* ehdr, const Elf64_Phdr* phdr) {
 	uint64_t base_size = 0;
 	for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
@@ -2399,10 +2705,22 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			     i, segment_addr, i, segment_file_size, i, segment_memory_size, i,
 			     magic_enum::enum_name(mode));
 
-			program->elf->LoadSegment(segment_addr, phdr[i].p_offset, segment_file_size);
-
 			bool skip_protect = (phdr[i].p_type == PT_LOAD && is_next_gen &&
 			                     mode == Common::VirtualMemory::Mode::NoAccess);
+
+			const bool apart = skip_protect && LinkTablesApart() && HoldsLinkTablesAlone(ehdr, phdr, i);
+			if (skip_protect && LinkTablesApart() && !apart) {
+				std::fprintf(stderr, "loader: %s: segment %d is not link tables alone, it stays in the title's memory\n",
+				             Common::PathToString(program->file_name.filename()).c_str(), i);
+			}
+			if (apart) {
+				EXIT_IF(segment_file_size > phdr[i].p_memsz);
+				std::vector<uint8_t> tables(phdr[i].p_memsz);
+				program->elf->LoadSegment(reinterpret_cast<uint64_t>(tables.data()), phdr[i].p_offset, segment_file_size);
+				program->link_tables.Add(phdr[i].p_vaddr, std::move(tables));
+			} else {
+				program->elf->LoadSegment(segment_addr, phdr[i].p_offset, segment_file_size);
+			}
 
 			if (Common::VirtualMemory::IsExecute(mode)) {
 				PatchProgram(program, segment_addr, segment_memory_size);
@@ -2547,6 +2865,43 @@ void RuntimeLinker::DeleteProgram(Program* p) {
 	}
 }
 
+// Why a module's tables cannot be kept apart; null: they can. Looked at before they are used: each one ends in its segment, what they name is
+// inside them, and nothing that belongs into the title's memory was kept with them.
+static const char* LinkTablesUnfit(Program* program) {
+	auto*       elf   = program->elf.get();
+	const auto& kept  = program->link_tables;
+	const auto& info  = *program->dynamic_info;
+	const auto  whole = [&](Elf64_Sxword tag, uint64_t size) {
+		const auto* dyn = elf->GetDynValue(tag);
+		return dyn == nullptr || !kept.Touches(dyn->d_un.d_ptr, 1) || kept.Holds(dyn->d_un.d_ptr, size);
+	};
+	if (!whole(DT_STRTAB, info.str_table_size) || !whole(DT_SYMTAB, info.symbol_table_total_size) ||
+	    !whole(DT_JMPREL, info.jmprela_table_size) || !whole(DT_RELA, info.rela_table_total_size)) {
+		return "a table does not end in its segment";
+	}
+	if (const char* fault = LinkTablesFault<Elf64_Sym, Elf64_Rela>(info.str_table, info.str_table_size, info.symbol_table, info.symbol_table_total_size,
+	                                                               {{info.rela_table, info.rela_table_total_size},
+	                                                                {info.jmprela_table, info.jmprela_table_size}});
+	    fault != nullptr) {
+		return fault;
+	}
+	for (const auto tag: {DT_SONAME, DT_OS_NEEDED_MODULE, DT_OS_NEEDED_MODULE_1, DT_OS_MODULE_INFO, DT_OS_MODULE_INFO_1, DT_OS_IMPORT_LIB,
+	                      DT_OS_IMPORT_LIB_1, DT_OS_EXPORT_LIB, DT_OS_EXPORT_LIB_1}) {
+		for (const auto* dyn: elf->GetDynList(tag)) {
+			if ((dyn->d_un.d_val & 0xffffffffu) >= info.str_table_size) {
+				return "a module's name is outside";
+			}
+		}
+	}
+	if (kept.Touches(info.init_array_vaddr, info.init_array_size) || kept.Touches(info.fini_array_vaddr, info.fini_array_size) ||
+	    kept.Touches(info.preinit_array_vaddr, info.preinit_array_size)) {
+		return "a list of start functions is among the tables";
+	}
+	bool written = false;
+	ForEachRelocation(program, [&](const Elf64_Rela* r, uint32_t /*index*/, bool /*jmprela*/) { written = written || kept.Touches(r->r_offset, 8); });
+	return written ? "a relocation writes into the tables" : nullptr;
+}
+
 void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -2560,20 +2915,20 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_HASH) && elf->HasDynValue(DT_HASH));
 	GetDynDataOs(elf, &program->dynamic_info->hash_table, DT_OS_HASH);
-	GetDynData(elf, program->base_vaddr, &program->dynamic_info->hash_table, DT_HASH);
+	GetDynData(program, &program->dynamic_info->hash_table, DT_HASH);
 	GetDynValue(elf, &program->dynamic_info->hash_table_size, DT_OS_HASHSZ);
 
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_STRTAB) && elf->HasDynValue(DT_STRTAB));
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_STRSZ) && elf->HasDynValue(DT_STRSZ));
 	GetDynDataOs(elf, &program->dynamic_info->str_table, DT_OS_STRTAB);
-	GetDynData(elf, program->base_vaddr, &program->dynamic_info->str_table, DT_STRTAB);
+	GetDynData(program, &program->dynamic_info->str_table, DT_STRTAB);
 	GetDynValue(elf, &program->dynamic_info->str_table_size, DT_OS_STRSZ);
 	GetDynValue(elf, &program->dynamic_info->str_table_size, DT_STRSZ);
 
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_SYMTAB) && elf->HasDynValue(DT_SYMTAB));
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_SYMENT) && elf->HasDynValue(DT_SYMENT));
 	GetDynDataOs(elf, &program->dynamic_info->symbol_table, DT_OS_SYMTAB);
-	GetDynData(elf, program->base_vaddr, &program->dynamic_info->symbol_table, DT_SYMTAB);
+	GetDynData(program, &program->dynamic_info->symbol_table, DT_SYMTAB);
 	GetDynValue(elf, &program->dynamic_info->symbol_table_total_size, DT_OS_SYMTABSZ);
 	GetDynValue(elf, &program->dynamic_info->symbol_table_entry_size, DT_OS_SYMENT);
 	GetDynValue(elf, &program->dynamic_info->symbol_table_entry_size, DT_SYMENT);
@@ -2597,18 +2952,29 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 		EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_JMPREL) && elf->HasDynValue(DT_JMPREL));
 		EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_PLTRELSZ) && elf->HasDynValue(DT_PLTRELSZ));
 		GetDynDataOs(elf, &program->dynamic_info->jmprela_table, DT_OS_JMPREL);
-		GetDynData(elf, program->base_vaddr, &program->dynamic_info->jmprela_table, DT_JMPREL);
+		GetDynData(program, &program->dynamic_info->jmprela_table, DT_JMPREL);
 		GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_OS_PLTRELSZ);
 		GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_PLTRELSZ);
 	}
 
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_RELA) && elf->HasDynValue(DT_RELA));
 	GetDynDataOs(elf, &program->dynamic_info->rela_table, DT_OS_RELA);
-	GetDynData(elf, program->base_vaddr, &program->dynamic_info->rela_table, DT_RELA);
+	GetDynData(program, &program->dynamic_info->rela_table, DT_RELA);
 	GetDynValue(elf, &program->dynamic_info->rela_table_total_size, DT_OS_RELASZ);
 	GetDynValue(elf, &program->dynamic_info->rela_table_total_size, DT_RELASZ);
 	GetDynValue(elf, &program->dynamic_info->rela_table_entry_size, DT_OS_RELAENT);
 	GetDynValue(elf, &program->dynamic_info->rela_table_entry_size, DT_RELAENT);
+	if (const char* fault = program->link_tables.Empty() ? nullptr : LinkTablesUnfit(program); fault != nullptr) {
+		// As without the switch: the tables go into the title's memory, and what points to them is worked out again.
+		std::fprintf(stderr, "loader: %s: %s; its link tables stay in the title's memory\n",
+		             Common::PathToString(program->file_name.filename()).c_str(), fault);
+		program->link_tables.GiveBack([program](uint64_t vaddr, const std::vector<uint8_t>& bytes) {
+			std::memcpy(reinterpret_cast<void*>(program->base_vaddr + vaddr), bytes.data(), bytes.size());
+		});
+		program->dynamic_info.reset();
+		ParseProgramDynamicInfo(program);
+		return;
+	}
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table_total_size % sizeof(Elf64_Rela) != 0 ||
 	                     program->dynamic_info->jmprela_table_size % sizeof(Elf64_Rela) != 0);
 	const auto rela_count = program->dynamic_info->rela_table_total_size / sizeof(Elf64_Rela);
@@ -2640,6 +3006,13 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	              DT_OS_NEEDED_MODULE);
 	GetDynModules(elf, &program->dynamic_info->import_modules, program->dynamic_info->str_table,
 	              DT_OS_NEEDED_MODULE_1);
+	if (std::ranges::any_of(program->dynamic_info->import_modules, [](const ModuleId& m) { return IsHeadsetModule(m.name); })) {
+		g_title_uses_headset.store(true, std::memory_order_relaxed);
+		if (!elf->IsShared()) {
+			int unknown = -1;
+			g_title_supports_vr.compare_exchange_strong(unknown, 1, std::memory_order_relaxed);
+		}
+	}
 	GetDynModules(elf, &program->dynamic_info->export_modules, program->dynamic_info->str_table,
 	              DT_OS_MODULE_INFO);
 	GetDynModules(elf, &program->dynamic_info->export_modules, program->dynamic_info->str_table,

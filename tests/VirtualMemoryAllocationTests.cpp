@@ -1896,6 +1896,62 @@ void TestPartialFlexibleMunmapAndFindNext() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// sceKernelMunmap, the POSIX call and the batch operation take every page the range touches and skip what is not mapped
+// (measured on a PS5 13.40).
+void TestMunmapSkipsHoles() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test     = "MunmapSkipsHoles";
+	constexpr uint64_t page     = SceKernelPageSize;
+	const auto         baseline = AvailableFlexibleMemory(test);
+	const auto         einval   = Libs::LibKernel::KERNEL_ERROR_EINVAL;
+
+	auto base = MapNamedFlexible(test, page * 5, SceKernelProtCpuRw, "holes");
+	CheckOk(test, KernelMunmap(base + page, page), "KernelMunmap(first hole)");
+	CheckOk(test, KernelMunmap(base + page * 3, page), "KernelMunmap(second hole)");
+	CheckOk(test, KernelMunmap(base, page * 5), "KernelMunmap(over the holes)");
+	Check(test, AvailableFlexibleMemory(test) == baseline, "an unmap over holes left memory mapped");
+	CheckOk(test, KernelMunmap(base, page * 5), "KernelMunmap(nothing mapped)");
+
+	base = MapNamedFlexible(test, page * 3, SceKernelProtCpuRw, "unaligned");
+	CheckOk(test, KernelMunmap(base + page + 0x10, 0x10), "KernelMunmap(inside a page)");
+	ExpectUnmapped(test, base + page);
+	Check(test, Query(test, base).is_flexible == 1 && Query(test, base + page * 2).is_flexible == 1,
+	      "an unmap inside a page took its neighbours");
+	CheckOk(test, KernelMunmap(base + page - 1, page + 2), "KernelMunmap(across two edges)");
+	Check(test, AvailableFlexibleMemory(test) == baseline, "an unaligned unmap left memory mapped");
+
+	base = MapNamedFlexible(test, page * 3, SceKernelProtCpuRw, "batch");
+	CheckOk(test, KernelMunmap(base + page, page), "KernelMunmap(hole for the batch)");
+	KernelBatchMapEntry entry {reinterpret_cast<void*>(base), 0, page * 3, 0, 0, 0, 1};
+	int                 processed = 0;
+	CheckOk(test, KernelBatchMap(&entry, 1, &processed), "KernelBatchMap(unmap over a hole)");
+	Check(test, processed == 1 && AvailableFlexibleMemory(test) == baseline, "a batch unmap over a hole left memory mapped");
+
+	base = MapNamedFlexible(test, page, SceKernelProtCpuRw, "refused");
+	Check(test, KernelMunmap(base, 0) == einval, "a length of 0 was accepted");
+	Check(test, KernelMunmap(base, UINT64_MAX) == einval, "a range that wraps was accepted");
+	Check(test, KernelMunmap(base, UINT64_MAX - base) == einval, "a range past the address space was accepted");
+	Check(test, KernelMunmap(0x10, page) == einval, "the first page was accepted");
+	Check(test, Query(test, base).is_flexible == 1, "a refused unmap unmapped");
+	CheckOk(test, KernelMunmap(base, page), "KernelMunmap(last)");
+	Check(test, AvailableFlexibleMemory(test) == baseline, "memory was left mapped");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+// A protection without an access bit maps: the pages are there, no one may touch them yet.
+void TestFlexibleMapWithoutAccessBits() {
+	using namespace Libs::LibKernel::Memory;
+	const char* test    = "FlexibleMapWithoutAccessBits";
+	void*       address = nullptr;
+	CheckOk(test, KernelMapNamedFlexibleMemory(&address, SceKernelPageSize, 0x100, 0, "no_access"),
+	        "KernelMapNamedFlexibleMemory(0x100)");
+	CheckOk(test, KernelMprotect(address, SceKernelPageSize, SceKernelProtCpuRw), "KernelMprotect");
+	*static_cast<volatile uint32_t*>(address) = 5;
+	Check(test, *static_cast<volatile uint32_t*>(address) == 5, "the page is not usable after mprotect");
+	CheckOk(test, KernelMunmap(reinterpret_cast<uint64_t>(address), SceKernelPageSize), "KernelMunmap");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestFlexibleRangeEditsCoalesce() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test     = "FlexibleRangeEditsCoalesce";
@@ -2704,7 +2760,7 @@ void TestBatchMappingOperationsAndPartialFailure() {
 	    {reservation, static_cast<uint64_t>(physical), page, SceKernelProtCpuRw, 0, 0, 0},
 	    {flexible, 0, page, SceKernelProtCpuRw, 0, 0, 3},
 	    {reservation, 0, page, SceKernelProtCpuRead, 0, 0, 2},
-	    {flexible, 0, page, SceKernelProtCpuRead, 2, 0, 4},
+	    {flexible, 0, page, SceKernelProtCpuRead, 0, 0, 2},
 	}};
 	int processed = -1;
 	CheckOk(test, KernelBatchMap(entries.data(), entries.size(), &processed), "KernelBatchMap");
@@ -2713,6 +2769,20 @@ void TestBatchMappingOperationsAndPartialFailure() {
 	            0, 1, 0, 1, "anon", physical);
 	ExpectRange(test, Query(test, base + page), base + page, base + page * 2, SceKernelProtCpuRead,
 	            1, 0, 0, 1, "anon");
+	// Operation 4 sets the type as well as the protection.
+	const int           type_before = Query(test, base).memory_type;
+	KernelBatchMapEntry retype {reservation, 0, page, SceKernelProtCpuRw, 2, 0, 4};
+	Check(test, type_before != 2, "the test needs another memory type to change to");
+	CheckOk(test, KernelBatchMap(&retype, 1, &processed), "KernelBatchMap(type and protection)");
+	Check(test, Query(test, base).memory_type == 2 && Query(test, base).protection == SceKernelProtCpuRw,
+	      "a batch type-protect left the memory type");
+	retype.type = 21;
+	Check(test, KernelBatchMap(&retype, 1, &processed) == Libs::LibKernel::KERNEL_ERROR_EINVAL && processed == 0 &&
+	                Query(test, base).memory_type == 2, "an unknown memory type was accepted");
+	// Flexible memory has no type to change: refused, and its protection stays (a PS5 Pro 11.60, our own probe).
+	KernelBatchMapEntry typed_flexible {flexible, 0, page, SceKernelProtCpuRw, 2, 0, 4};
+	Check(test, KernelBatchMap(&typed_flexible, 1, &processed) == Libs::LibKernel::KERNEL_ERROR_EOPNOTSUPP && processed == 0 &&
+	                Query(test, base + page).protection == SceKernelProtCpuRead, "flexible memory took a type");
 	std::array<KernelBatchMapEntry, 3> partial {{
 	    {reservation, 0, page, 0, 0, 0, 1},
 	    {nullptr, static_cast<uint64_t>(physical), page, SceKernelProtCpuRw, 0, 0, 0},
@@ -3103,8 +3173,6 @@ void TestMunmapRoundsToPages() {
 	constexpr uint64_t page     = SceKernelPageSize;
 	const auto         baseline = AvailableFlexibleMemory(test);
 	const auto         base     = MapNamedFlexible(test, 2 * page, SceKernelProtCpuRw, "round");
-	Check(test, KernelMunmap(base + page / 4, page) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-	      "munmap accepted an unaligned address");
 	CheckOk(test, KernelMunmap(base, 0x100), "unmap part of the first page");
 	ExpectUnmapped(test, base + 0x100);
 	ExpectRange(test, Query(test, base + page), base + page, base + 2 * page, SceKernelProtCpuRw, 1,
@@ -3982,6 +4050,51 @@ void TestAmmRemapIntoPrt() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// #70: a title's command buffer that is full: what it holds is said once it is refused.
+void TestAmmFullBufferIsDescribed() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test   = "AmmFullBufferIsDescribed";
+	constexpr uint64_t block  = 0x200000;
+	constexpr uint64_t target = kExtendedMemoryBase + 0x26000000;
+	constexpr uint64_t old    = kExtendedMemoryBase + 0x28000000;
+	setenv("KYTY_AMPR_FULL_LOG", "1", 1);
+	AmmCommandBuffer   commands(test);
+	const auto remap = commands.Find<int(KYTY_SYSV_ABI*)(void*, uint64_t, uint64_t, uint64_t, int32_t, int32_t)>("0Xo9g4goDXU");
+	const auto reset = commands.Find<int(KYTY_SYSV_ABI*)(void*)>("baQO9ez2gL4");
+	const auto append = [&](uint64_t to) { return remap(commands.header.data(), to, old, block, SceKernelProtCpuRead, 0x3f3); };
+	for (int i = 0; i < 3; i++) {
+		CheckOk(test, append(target), "append before the reset");
+	}
+	CheckOk(test, reset(commands.header.data()), "reset");
+	for (int i = 0; i < 4; i++) { // (the buffer has 64 bytes, a record 16)
+		CheckOk(test, append(i == 3 ? target + block : target), "append after the reset");
+	}
+
+	std::fflush(stderr);
+	std::FILE* file = std::tmpfile();
+	const int  kept = dup(STDERR_FILENO);
+	Check(test, file != nullptr && kept >= 0 && dup2(fileno(file), STDERR_FILENO) >= 0, "stderr to a file");
+	const int refused = append(target);
+	std::fflush(stderr);
+	dup2(kept, STDERR_FILENO);
+	close(kept);
+	std::rewind(file);
+	std::string text;
+	for (int c = std::fgetc(file); c != EOF; c = std::fgetc(file)) {
+		text.push_back(static_cast<char>(c));
+	}
+	std::fclose(file);
+	Check(test, refused != 0, "a full buffer took a record");
+	for (const char* part: {"refused (full)", "holds 4 commands in 64 of 64 bytes, 0 bytes before the first", "submitted 0 times", "2 different commands",
+	                        "4 x remap into PRT       64 bytes", "3 times: remap into PRT 0x", "[3] at 48: remap into PRT", "48 of 64 bytes, 3 commands", "(this one)"}) {
+		if (text.find(part) == std::string::npos) {
+			std::fprintf(stderr, "missing: %s\nin:\n%s", part, text.c_str());
+			Check(test, false, "the refusal does not say what the buffer holds");
+		}
+	}
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 // KYTY_AMM_TRACE_FILE (memory.cpp AmmTrace): the lines of a map, an unmap to PRT through an AMM command buffer, an
 // allocate-prt over the hole and an unmap; the once-a-second flush; the line bound; and nothing written when off.
 void TestAmmTraceFile() {
@@ -4147,8 +4260,7 @@ void TestAutomaticMemoryReuseAndAliases() {
 	const auto         end      = static_cast<int64_t>(KernelGetDirectMemorySize());
 	int64_t            physical = -1;
 	CheckOk(test, UnmapAmmMemory(base, block), "AMM unmap empty range");
-	Check(test, KernelMunmap(base, block) == Libs::LibKernel::KERNEL_ERROR_EACCES,
-	      "kernel unmap unexpectedly accepted an empty range");
+	CheckOk(test, KernelMunmap(base, block), "kernel unmap empty range");
 	for (const auto [address, size] : {std::pair{base + 1, page}, {base, page - 1},
 	                                  {kExtendedMemoryBase - page, page},
 	                                  {kExtendedMemoryBase + kExtendedMemorySize - page, page * 2}})
@@ -4470,6 +4582,94 @@ void TestAutomaticMemoryResidentPackingAndDemotion() {
 	TestSetAutomaticResidencyHook(0, nullptr);
 	CheckOk(test, KernelCheckedReleaseDirectMemory(phys, block * 8), "release 8-block automatic pool");
 	std::printf("[host]    %-48s ok\n", test);
+}
+
+// (superkeka's 6068915c8, TestAutomaticMemoryLowestResidentFit) Thousands of maps and unmaps in any order, with blocks
+// becoming resident or leaving: each map lands on the lowest address where it fits inside one resident block, as a
+// walk over all the free pages finds it. Run with the legacy walk and with the per-block index (KYTY_AMM_FAST_RESERVE=1,
+// MastaG's b70344c49, this tree's form of his free-run cache).
+void TestAutomaticMemoryLowestResidentFitMode(int fast_reserve) {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test   = fast_reserve == 0 ? "AutomaticMemoryLowestResidentFit(legacy)" : "AutomaticMemoryLowestResidentFit(index)";
+	constexpr uint64_t block  = 0x200000;
+	constexpr uint64_t unit   = 0x10000;
+	constexpr uint32_t blocks = 12;
+	constexpr uint32_t per    = block / unit;
+	constexpr uint64_t base   = kExtendedMemoryBase + 0x28000000;
+	const auto         end    = static_cast<int64_t>(KernelGetDirectMemorySize());
+	int64_t            phys   = -1;
+	TestSetAutomaticFastReserve(fast_reserve);
+	CheckOk(test, AllocateDirectMemory(0, end, block * blocks, block, 0, &phys, true), "allocate the pool");
+	const auto      phys_u   = static_cast<uint64_t>(phys);
+	static uint64_t s_first  = 0;
+	static uint64_t s_mask   = 0;
+	s_first                  = phys_u / block;
+	s_mask                   = 0xb5bull; // some blocks in the middle are not resident
+	TestSetAutomaticResidencyHook(block, [](uint64_t idx) {
+		return idx >= s_first && idx - s_first < blocks && ((s_mask >> (idx - s_first)) & 1ull) != 0;
+	});
+	struct Live {
+		uint64_t vaddr, size, offset;
+	};
+	std::vector<bool> used(size_t {blocks} * per, false);
+	std::vector<Live> live;
+	uint64_t          seed = 0x9e3779b97f4a7c15ull;
+	auto              next = [&](uint64_t below) {
+		seed ^= seed << 13u;
+		seed ^= seed >> 7u;
+		seed ^= seed << 17u;
+		return seed % below;
+	};
+	uint64_t placed = 0;
+	for (uint32_t step = 0; step < 6000; step++) {
+		if (step % 500 == 499) {
+			s_mask ^= 1ull << next(blocks); // a block becomes resident, or leaves
+		}
+		const uint64_t units  = next(8) == 0 ? 1 + next(per) : 1 + next(4);
+		int64_t        expect = -1;
+		for (uint32_t b = 0; b < blocks && expect < 0; b++) {
+			uint32_t run = 0;
+			for (uint32_t u = 0; u < per && ((s_mask >> b) & 1ull) != 0 && expect < 0; u++) {
+				run = used[size_t {b} * per + u] ? 0 : run + 1;
+				if (run == units) {
+					expect = static_cast<int64_t>(b * per + u + 1 - units);
+				}
+			}
+		}
+		if (expect >= 0 && next(100) < 60) {
+			const uint64_t vaddr = base + uint64_t {step} * block;
+			CheckOk(test, MapAutomaticMemory(vaddr, units * unit, SceKernelMtypeC, SceKernelProtCpuRw), "map");
+			const uint64_t offset = Query(test, vaddr).offset;
+			Check(test, offset == phys_u + static_cast<uint64_t>(expect) * unit, "a map missed the lowest place in a resident block");
+			for (uint64_t u = 0; u < units; u++) {
+				used[static_cast<size_t>(expect) + u] = true;
+			}
+			live.push_back({vaddr, units * unit, offset});
+			placed++;
+		} else if (!live.empty()) {
+			const size_t at = next(live.size());
+			const Live   l  = live[at];
+			live[at]        = live.back();
+			live.pop_back();
+			CheckOk(test, UnmapAmmMemory(l.vaddr, l.size), "unmap");
+			for (uint64_t u = 0; u < l.size / unit; u++) {
+				used[(l.offset - phys_u) / unit + u] = false;
+			}
+		}
+	}
+	Check(test, placed > 2000, "too few maps to tell");
+	for (const auto& l: live) {
+		CheckOk(test, UnmapAmmMemory(l.vaddr, l.size), "last unmaps");
+	}
+	TestSetAutomaticResidencyHook(0, nullptr);
+	CheckOk(test, KernelCheckedReleaseDirectMemory(phys, block * blocks), "release the pool");
+	TestSetAutomaticFastReserve(-1);
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+void TestAutomaticMemoryLowestResidentFit() {
+	TestAutomaticMemoryLowestResidentFitMode(0);
+	TestAutomaticMemoryLowestResidentFitMode(1);
 }
 
 // KYTY_AMM_FAST_RESERVE: the per-block index must pick exactly what the legacy walk picks, across random
@@ -6867,6 +7067,7 @@ int main(int argc, char** argv) {
 		RunTest(TestAutomaticMemoryFragmentedMap);
 		RunTest(TestAutomaticMemoryBestFit);
 		RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
+		RunTest(TestAutomaticMemoryLowestResidentFit);
 		RunTest(TestAutomaticFastReserveIndex);
 		RunTest(TestFragmentedMemoryPoolBacking);
 		RunTest(TestMemoryPoolMiddleDecommitAndReuse);
@@ -6885,6 +7086,8 @@ int main(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "--virtual-ranges-only") == 0) {
 		RunTest(TestFlexibleNoCoalescePreservesBoundaries);
 		RunTest(TestFlexibleRangeEditsCoalesce);
+		RunTest(TestFlexibleMapWithoutAccessBits);
+		RunTest(TestMunmapSkipsHoles);
 		RunTest(TestPageTableStatsTrackRangeEdits);
 		RunTest(TestPartialFlexibleMunmapAndFindNext);
 		RunTest(TestReserveMapFixedAndNoOverwrite);
@@ -6991,9 +7194,12 @@ int main(int argc, char** argv) {
 	RunTest(TestRuntimeMemoryOwnerLifecycle);
 	RunTest(TestFlexibleMapQueryAndWholeMunmap);
 	RunTest(TestAnonymousMmapUsesFlexibleMemory);
+	RunTest(TestAmmFullBufferIsDescribed);
 	RunTest(TestAmmRemapIntoPrt);
 	RunTest(TestPartialFlexibleMunmapAndFindNext);
 	RunTest(TestFlexibleRangeEditsCoalesce);
+	RunTest(TestFlexibleMapWithoutAccessBits);
+	RunTest(TestMunmapSkipsHoles);
 	RunTest(TestPageTableStatsTrackRangeEdits);
 	RunTest(TestReserveMapFixedAndNoOverwrite);
 	RunTest(TestFixedNoOverwriteRejectsReservedRange);
@@ -7041,6 +7247,7 @@ int main(int argc, char** argv) {
 	RunTest(TestAutomaticMemoryFragmentedMap);
 	RunTest(TestAutomaticMemoryBestFit);
 	RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
+	RunTest(TestAutomaticMemoryLowestResidentFit);
 	RunTest(TestAutomaticFastReserveIndex);
 	RunTest(TestMemoryPoolReserveInsideReservation);
 	RunTest(TestMemoryPoolAlignmentContracts);

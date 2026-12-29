@@ -166,6 +166,35 @@ inline void SleepMicro(uint32_t micros) {
 #define SDL_OpenAudioDevice         Fake::OpenAudioDevice
 #define SDL_CloseAudioDevice        Fake::CloseAudioDevice
 #include "libs/audio.cpp"
+
+// The 12-channel stream of an output with ceiling channels, as the tests see it.
+namespace {
+bool                 host_heights = false;
+int                  heights_open = 0;
+std::vector<uint8_t> heights_pcm;
+struct FakeHeights final: Libs::Audio::HeightsStream {
+	int queued = 0;
+	FakeHeights() { heights_open++; }
+	~FakeHeights() override { heights_open--; }
+	bool Put(const void* data, uint32_t bytes) override {
+		const auto* p = static_cast<const uint8_t*>(data);
+		heights_pcm.assign(p, p + bytes);
+		queued += static_cast<int>(bytes);
+		return true;
+	}
+	int                  Queued() override { return queued; }
+	void                 Clear() override { queued = 0; }
+	[[nodiscard]] double PeriodSeconds() const override { return 1024.0 / 48000.0; }
+};
+} // namespace
+namespace Libs::Audio {
+bool HeightsHost(bool) {
+	return host_heights;
+}
+std::unique_ptr<HeightsStream> OpenHeightsStream(uint32_t) {
+	return host_heights ? std::make_unique<FakeHeights>() : nullptr;
+}
+} // namespace Libs::Audio
 #undef Thread
 #undef SDL_InitSubSystem
 #undef SDL_QuitSubSystem
@@ -185,6 +214,13 @@ int GetActiveControllerId() {
 	return 0;
 }
 float GetSettingScale(Setting) {
+	return 1.0f;
+}
+// The per-pad forms audio.cpp asks for a pad port (controller profiles): one pad, full strength.
+int GetActiveControllerIdForUser(int) {
+	return 0;
+}
+float GetPadSettingScale(Setting, int) {
 	return 1.0f;
 }
 
@@ -520,6 +556,48 @@ void TestControllerSpeakerPacing() {
 	      "stalled USB speaker waited longer than one audio block");
 }
 
+// sceAudioOutSetMixLevelPadSpk: taken and kept. Without a controller the port's sound stays whole on the main output at every level; with one that plays it, the
+// main output gets nothing, as before.
+void TestControllerSpeakerMixLevel() {
+	const std::array pcm {0.5f, -0.5f};
+	const auto       play = [&](Fixture& f, Audio::Id port) {
+		Audio::OutputParam output {port, pcm.data()};
+		f.audio.AudioOutOutputs(&output, 1, false);
+	};
+	{
+		Fixture    f;
+		const auto speaker = f.audio.AudioOutOpen(4, 1, 48000, Audio::Format::FloatStereo);
+		const auto tv      = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::FloatStereo);
+		const auto whole   = [&] {
+			auto& all = streams[0]->pcm; // (the last block put in)
+			all.clear();
+			play(f, speaker);
+			float       got[2] {};
+			Check(all.size() == sizeof(got), "nothing was queued");
+			std::memcpy(got, all.data(), sizeof(got));
+			Check(got[0] == 0.5f && got[1] == -0.5f, "without a controller the sound is not whole on the main output");
+		};
+		whole();
+		for (const int level: {8192, 0, 32768, -1, 40000}) {
+			Check(f.audio.AudioOutSetMixLevelPadSpk(speaker, level) == OK, "a level was refused");
+			whole();
+		}
+		Check(f.audio.AudioOutSetMixLevelPadSpk(tv, 8192) == Libs::Audio::AUDIO_OUT_ERROR_INVALID_PORT_TYPE, "a main port took a level");
+		Check(f.audio.AudioOutSetMixLevelPadSpk(Audio::Id(33), 8192) == Libs::Audio::AUDIO_OUT_ERROR_INVALID_PORT, "a port that is none took a level");
+	}
+	{
+		Fixture f;
+		pad_connected      = true;
+		pad_queue_us       = 1000;
+		const auto speaker = f.audio.AudioOutOpen(4, 1, 48000, Audio::Format::FloatStereo);
+		for (const int level: {32768, 0}) {
+			Check(f.audio.AudioOutSetMixLevelPadSpk(speaker, level) == OK, "a level was refused");
+			play(f, speaker);
+			for (const auto& stream: streams) Check(stream->pcm.empty(), "the main output got a sound that the controller plays");
+		}
+	}
+}
+
 void TestInvalidBatchSize() {
 	Libs::Audio::AudioOut::AudioOutOutputParam param {};
 	for (const auto count: {0u, 33u}) {
@@ -579,18 +657,21 @@ void TestChannelGains() {
 	f.audio.AudioOutOutputs(&output, 1, false);
 	CheckOutputSamples<int16_t>({10000, -5000}, "integer channel gains changed original PCM");
 
-	const std::array surround_pcm {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
-	for (const auto format: {Audio::Format::Float8Ch, Audio::Format::Float12Ch}) {
-		const auto surround = f.audio.AudioOutOpen(0, 1, 48000, format);
-		output = {surround, surround_pcm.data(), surround_pcm.data()};
-		f.audio.AudioOutOutputs(&output, 1, false);
-		if (format == Audio::Format::Float8Ch) {
-			CheckOutputSamples({1.0f, 4.0f, 9.0f, 16.0f, 49.0f, 64.0f, 25.0f, 36.0f},
-			                   "channel reordering used destination channel gains");
-		} else {
-			CheckOutputSamples({82.0f, 104.0f, 9.0f, 16.0f, 170.0f, 208.0f, 25.0f, 36.0f},
-			                   "height downmix lost per-channel gains");
-		}
+	// A stereo device (the fake one's default): an 8 channel port is folded down here, fronts whole, centre and
+	// surrounds 3 dB down, no LFE. The 8 channel layouts are in TestSurroundGainsOnASurroundDevice.
+	const std::array<float, 8> fold_pcm {0.1f, 0.2f, 0.3f, 0.9f, 0.05f, 0.06f, 0.07f, 0.08f};
+	const auto                 folded = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Float8Ch);
+	output = {folded, fold_pcm.data(), nullptr};
+	f.audio.AudioOutOutputs(&output, 1, false);
+	{
+		const double k   = 0.70710678118654752;
+		const auto&  out = streams.back()->pcm;
+		float        got[2] {};
+		Check(out.size() == sizeof(got), "8 channel port on a stereo device was not queued as stereo");
+		std::memcpy(got, out.data(), sizeof(got));
+		const auto near = [](double x, double y) { return x - y < 1e-6 && y - x < 1e-6; };
+		Check(near(got[0], 0.1 + k * (0.3 + 0.05 + 0.07)) && near(got[1], 0.2 + k * (0.3 + 0.06 + 0.08)),
+		      "stereo fold-down is not fronts whole, centre and surrounds 3 dB down, no LFE");
 	}
 	pad_connected = true;
 	const auto speaker = f.Open(2, 4);
@@ -599,6 +680,63 @@ void TestChannelGains() {
 	f.audio.AudioOutOutputs(&output, 1, false);
 	Check(queued_pad_gains != nullptr && queued_pad_gains[0] == gains[0] && queued_pad_gains[1] == gains[1],
 	      "connected controller did not receive channel gains");
+}
+void TestSurroundGainsOnASurroundDevice() {
+	// A 7.1 device takes the port's 8 channels as they are; a stereo one gets the fold-down (TestChannelGains).
+	device_channels = 8;
+	Check(Libs::Audio::DetectedOutputChannels(true) == 8, "7.1 device not detected");
+	{
+		Fixture f;
+		const std::array surround_pcm {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
+		for (const auto format: {Audio::Format::Float8Ch, Audio::Format::Float12Ch}) {
+			const auto surround = f.audio.AudioOutOpen(0, 1, 48000, format);
+			Audio::OutputParam output {surround, surround_pcm.data(), surround_pcm.data()};
+			f.audio.AudioOutOutputs(&output, 1, false);
+			if (format == Audio::Format::Float8Ch) {
+				CheckOutputSamples({1.0f, 4.0f, 9.0f, 16.0f, 49.0f, 64.0f, 25.0f, 36.0f},
+				                   "channel reordering used destination channel gains");
+			} else {
+				CheckOutputSamples({82.0f, 104.0f, 9.0f, 16.0f, 170.0f, 208.0f, 25.0f, 36.0f},
+				                   "height downmix lost per-channel gains");
+			}
+		}
+	}
+	device_channels = 2;
+	Check(Libs::Audio::DetectedOutputChannels(true) == 2, "stereo device not detected once the ports closed");
+}
+void TestTwelveChannelsOnAnOutputWithACeiling() {
+	device_channels = 12; // SDL plays 8 of them at most.
+	host_heights    = true;
+	Check(Libs::Audio::DetectedOutputChannels(true) == 8, "an output with 12 channels is not taken as 7.1 by SDL");
+	{
+		Fixture f;
+		const std::array in {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
+		const auto       got = [] {
+			std::array<float, 12> out {};
+			Check(heights_pcm.size() == sizeof(out), "a 12-channel port did not queue 12 channels");
+			std::memcpy(out.data(), heights_pcm.data(), sizeof(out));
+			return out;
+		};
+		const auto guest = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Float12Ch);
+		Audio::OutputParam output {guest, in.data(), nullptr};
+		f.audio.AudioOutOutputs(&output, 1, false);
+		Check(got() == std::array {1.0f, 2.0f, 3.0f, 4.0f, 7.0f, 8.0f, 5.0f, 6.0f, 9.0f, 10.0f, 11.0f, 12.0f},
+		      "a title's 12 channels are in the wrong order");
+		const auto mix = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Float12ChStd);
+		output         = {mix, in.data(), nullptr};
+		f.audio.AudioOutOutputs(&output, 1, false);
+		Check(got() == in, "the 12-channel object mix was reordered");
+		Check(f.audio.AudioOutHasDevice(mix), "a 12-channel port has no device");
+		const auto seven = f.audio.AudioOutOpen(0, 1, 48000, Audio::Format::Float8ChStd);
+		output           = {seven, in.data(), nullptr};
+		f.audio.AudioOutOutputs(&output, 1, false);
+		Check(streams.back()->spec.channels == 8, "an 8-channel port left SDL");
+		Check(heights_open == 2, "wrong number of 12-channel streams");
+	}
+	Check(heights_open == 0, "a 12-channel stream leaked");
+	host_heights    = false;
+	device_channels = 2;
+	Check(Libs::Audio::DetectedOutputChannels(true) == 2, "stereo device not detected once the ports closed");
 }
 void TestHostChannelsAreHeldFromBeforeTheFirstStream() {
 	device_channels = 6;
@@ -628,9 +766,12 @@ int main() {
 	TestFallbackUsesEachPortsPeriod();
 	TestFailedQueueUsesFallbackClock();
 	TestControllerSpeakerPacing();
+	TestControllerSpeakerMixLevel();
 	TestInvalidBatchSize();
 	TestZeroOutputFrequency();
 	TestChannelGains();
+	TestSurroundGainsOnASurroundDevice();
+	TestTwelveChannelsOnAnOutputWithACeiling();
 	TestHostChannelsAreHeldFromBeforeTheFirstStream();
 	Check(streams.empty(), "output stream leaked");
 	std::puts("AudioOutTimingTests: all cases passed");

@@ -116,7 +116,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 
 	// Queue selection:
 	// - HLX FSR 4 defaults to async compute (family=1): 4.19-4.45 ms on Yotei/Demon's Souls vs 7.17 ms on direct.
-	// - HLX DLSS Model E defaults to direct (family=0): GTA VI drives 16 KFD async compute queues on MEC.
+	// - HLX DLSS Model E defaults to direct (family=0): PPSA38500 drives 16 KFD async compute queues on MEC.
 	// - KYTY_HLX_QUEUE=compute|direct overrides either default.
 	bool want_compute = !want_dlss_e;
 	const char* qenv = getenv("KYTYPS5_HLX_QUEUE");
@@ -298,7 +298,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	VkImageCreateInfo     img_cis[kRegions] {};
 	NVSDK_NGX_Resource_VK ngx_res[kRegions] {};
 	int                   fds[kRegions] {-1, -1, -1, -1, -1, -1};
-	LayoutReply           rep {kLayoutMagic, 0, {}};
+	LayoutReply           rep {kLayoutMagic, 0, {}, kRunsMagic, kRunsVulkan, {}};
 	for (uint32_t i = 0; i < kRegions; i++) {
 		const VkFormat vf = Gfx10ToVk(lay.r[i].format);
 		if (vf == VK_FORMAT_UNDEFINED) return 8;
@@ -799,7 +799,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 				if (msg_fd >= 0) close(msg_fd);
 				prepared = false;
 				Done bad {kDoneMagic, -1, msg.g.id, last_gpu, last_hlx, 0, 0};
-				send(conn, &bad, sizeof(bad), MSG_NOSIGNAL);
+				send(conn, &bad, kDoneSent, MSG_NOSIGNAL);
 				continue;
 			}
 			prepared = false;
@@ -817,7 +817,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 			if (!prepared || msg.g.id != prep_id) {
 				prepared = false;
 				Done bad {kDoneMagic, -1, msg.g.id, last_gpu, last_hlx, 0, 0};
-				send(conn, &bad, sizeof(bad), MSG_NOSIGNAL);
+				send(conn, &bad, kDoneSent, MSG_NOSIGNAL);
 				continue;
 			}
 			prepared = false;

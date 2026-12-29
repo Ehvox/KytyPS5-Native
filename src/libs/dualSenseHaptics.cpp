@@ -1,3 +1,5 @@
+#include "graphics/presentation/vrInput.h"
+#include "libs/hapticShape.h"
 #include "libs/dualSenseHaptics.h"
 
 #include "common/logging/log.h"
@@ -9,12 +11,25 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef __linux__
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <sound/asound.h>
+#include <string>
+#include <string_view>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 namespace Libs::Controller::DualSenseHaptics {
 
@@ -27,6 +42,9 @@ struct Stream {
 	SDL_AudioDeviceID           device     = 0;
 	uint64_t                    next_check = 0;
 	std::vector<float>          buffer;
+	// For the headset's controllers: what each side feels like (each port goes on with its own sound), and the sound with its volume.
+	Haptics::Shaper             shapers[2];
+	std::vector<float>          shaped;
 	// KYTY_DUALSENSE_BT_HAPTICS=0: the motors' last values and when they were sent (rate limit).
 	uint16_t                    motor_low  = 0;
 	uint16_t                    motor_high = 0;
@@ -57,7 +75,13 @@ constexpr uint32_t MAX_QUEUE_MS = 80;
 // most every MOTOR_MIN_MS, and its speaker port is refused, so the pad speaker's sound plays on the main output (as when
 // no DualSense takes it, audio.cpp). USB is unchanged.
 constexpr uint64_t MOTOR_MIN_MS = 50;
-constexpr uint64_t STAT_MS      = 10000;
+// Rumble made from haptics on a wireless pad: at most every MOTOR_MIN_MS_WIRELESS, in MOTOR_LEVELS steps per motor (SDL
+// sends no report for an unchanged value, so nearby values cost nothing). A DualShock 4 over Bluetooth takes a 78-byte
+// output report per change; with up to 20 a second one lost its input while BlueZ reported EAGAIN on output writes
+// (PR #75). 10 a second is under a quarter of the ~47 a second that already drops some links (bluez#2431).
+constexpr uint64_t MOTOR_MIN_MS_WIRELESS = 100;
+constexpr uint32_t MOTOR_LEVELS          = 16;
+constexpr uint64_t STAT_MS               = 10000;
 
 void StatLine(Stream* stream, int controller, bool wireless) {
 	auto&          s   = stream->stat;
@@ -106,8 +130,246 @@ int                g_controller      = -1;
 int                g_haptics_streams = 0;
 uint8_t            g_large_motor = 0, g_small_motor = 0;
 uint64_t           g_rumble_until = 0, g_haptics_until = 0;
+constexpr uint64_t HEADPHONE_CHECK_MS   = 2000;
 int                g_speaker_controller = -1;
+bool               g_speaker_headphones = false;
+uint64_t           g_speaker_headphone_check = 0;
 std::map<int, int> g_speaker_streams;
+
+// The ALSA card of a wired pad's own sound device, -1: not known. The pad (/dev/hidraw<N>) and the card hang under the same USB device.
+// Must be called without holding g_mutex or SDL_LockJoysticks().
+#ifdef KYTY_TEST_PAD_SOUND_CARD
+int PadSoundCard(int controller) {
+	return KYTY_TEST_PAD_SOUND_CARD(controller);
+}
+#elif defined(__linux__)
+// <prefix><digits>: the digits' value, else -1.
+int NumberAfter(const std::string& name, std::string_view prefix) {
+	if (name.size() <= prefix.size() || name.size() > prefix.size() + 6 || name.compare(0, prefix.size(), prefix) != 0 ||
+	    !std::all_of(name.begin() + static_cast<std::ptrdiff_t>(prefix.size()), name.end(), [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+		return -1;
+	}
+	return std::stoi(name.substr(prefix.size()));
+}
+int PadSoundCard(int controller) {
+	std::string hid_path;
+	SDL_LockJoysticks();
+	if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(controller)); pad != nullptr) {
+		if (const char* path = SDL_GetGamepadPath(pad); path != nullptr) {
+			hid_path = path;
+		}
+	}
+	SDL_UnlockJoysticks();
+	const auto hid_name = hid_path.substr(hid_path.find_last_of('/') + 1);
+	if (NumberAfter(hid_name, "hidraw") < 0) {
+		return -1;
+	}
+	std::error_code       ec;
+	const auto            dev = std::filesystem::canonical("/sys/class/hidraw/" + hid_name + "/device", ec);
+	std::filesystem::path usb_dir;
+	for (auto cur = dev; !ec && cur != cur.parent_path() && cur != "/sys/devices"; cur = cur.parent_path()) {
+		std::error_code none;
+		if (std::filesystem::exists(cur / "idVendor", none)) {
+			usb_dir = cur;
+			break;
+		}
+	}
+	if (usb_dir.empty()) {
+		return -1;
+	}
+	const std::string usb_prefix = usb_dir.string() + "/";
+	for (std::filesystem::directory_iterator it("/sys/class/sound", ec), end; !ec && it != end; it.increment(ec)) {
+		const int card = NumberAfter(it->path().filename().string(), "card");
+		if (card < 0) {
+			continue;
+		}
+		std::error_code card_ec;
+		const auto      card_dev = std::filesystem::canonical(it->path() / "device", card_ec);
+		if (!card_ec && card_dev.string().compare(0, usb_prefix.size(), usb_prefix) == 0) {
+			return card;
+		}
+	}
+	return -1;
+}
+#else
+int PadSoundCard(int) {
+	return -1;
+}
+#endif
+
+#ifdef KYTY_TEST_HEADPHONES_CONNECTED
+bool HeadphonesConnected(int controller) {
+	return KYTY_TEST_HEADPHONES_CONNECTED(controller);
+}
+#else
+bool HeadphonesConnected(int controller) {
+	// Must be called without holding g_mutex or SDL_LockJoysticks().
+#ifdef __linux__
+	const int card = PadSoundCard(controller);
+	if (card < 0) {
+		return false;
+	}
+	const std::string ctl_path = "/dev/snd/controlC" + std::to_string(card);
+	const int         fd       = ::open(ctl_path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	snd_ctl_elem_value val {};
+	val.id.iface = SNDRV_CTL_ELEM_IFACE_CARD;
+	std::strncpy(reinterpret_cast<char*>(val.id.name), "Headphone Jack", sizeof(val.id.name) - 1);
+	const int rc = ::ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &val);
+	::close(fd);
+	return rc == 0 && val.value.integer.value[0] != 0;
+#else
+	(void)controller;
+	return false;
+#endif
+}
+#endif
+
+// Several wired DualSenses: SDL names their sound devices alike and does not tell which card is behind one. So a new one
+// gets silence for a moment, and the card that starts to run meanwhile is its card. On a thread of its own (the sound of the
+// title goes on), once per device; a device id names one connection, as a pad's id does.
+class DeviceCards {
+public:
+	~DeviceCards() { Stop(); }
+	// The device among `devices` that is `card`'s; 0: none, or not known yet (*pending: ask again soon).
+	SDL_AudioDeviceID Find(const std::vector<SDL_AudioDeviceID>& devices, int card, bool* pending) {
+#ifdef KYTY_TEST_DEVICE_CARD
+		*pending = false;
+		for (const auto device: devices) {
+			if (KYTY_TEST_DEVICE_CARD(device) == card) {
+				return device;
+			}
+		}
+		return 0;
+#else
+		std::vector<SDL_AudioDeviceID> unknown;
+		std::lock_guard                lock(m_mutex);
+		for (const auto device: devices) {
+			const auto it = m_cards.find(device);
+			if (it != m_cards.end() && it->second.card == card) {
+				return device;
+			}
+			if (it == m_cards.end() || (it->second.card < 0 && it->second.tries < MAX_TRIES)) {
+				unknown.push_back(device);
+			}
+		}
+		*pending = m_busy;
+#ifdef __linux__
+		// (Not while Stop() waits for the thread, which needs m_mutex itself.)
+		std::unique_lock thread_lock(m_thread_mutex, std::try_to_lock);
+		if (thread_lock.owns_lock() && !m_busy && !unknown.empty() && SDL_GetTicks() >= m_next) {
+			if (m_thread.joinable()) {
+				m_thread.join(); // it is done
+			}
+			m_busy   = true;
+			m_stop   = false;
+			m_thread = std::thread([this, unknown = std::move(unknown)] { Look(unknown); });
+			*pending = true;
+		}
+#endif
+		return 0;
+#endif
+	}
+	// The only pad and the only device: they belong together, also when a second pad comes while this one plays.
+	void Note(SDL_AudioDeviceID device, int controller) {
+#ifndef KYTY_TEST_DEVICE_CARD
+		{
+			std::lock_guard lock(m_mutex);
+			if (const auto it = m_cards.find(device); it != m_cards.end() && it->second.card >= 0) {
+				return;
+			}
+		}
+		if (const int card = PadSoundCard(controller); card >= 0) {
+			std::lock_guard lock(m_mutex);
+			m_cards[device].card = card;
+		}
+#else
+		(void)device;
+		(void)controller;
+#endif
+	}
+	void Stop() {
+		m_stop = true;
+		std::lock_guard lock(m_thread_mutex);
+		if (m_thread.joinable()) {
+			m_thread.join();
+		}
+	}
+
+private:
+	static constexpr int MAX_TRIES = 5;
+	struct Known {
+		int card = -1, tries = 0;
+	};
+#if defined(__linux__) && !defined(KYTY_TEST_DEVICE_CARD)
+	// The cards whose playback runs now.
+	static std::vector<int> Running() {
+		std::vector<int> cards;
+		std::error_code  ec;
+		for (std::filesystem::directory_iterator it("/proc/asound", ec), end; !ec && it != end; it.increment(ec)) {
+			const int card = NumberAfter(it->path().filename().string(), "card");
+			if (card < 0) {
+				continue;
+			}
+			std::ifstream status(it->path() / "pcm0p/sub0/status");
+			std::string   line;
+			if (std::getline(status, line) && line.find("RUNNING") != std::string::npos) {
+				cards.push_back(card);
+			}
+		}
+		return cards;
+	}
+	int CardOf(SDL_AudioDeviceID device) const {
+		const auto          before = Running();
+		const SDL_AudioSpec spec {SDL_AUDIO_F32, 4, 48000};
+		auto*               stream = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr); // with nothing in it: silence
+		int                 card   = -1;
+		if (stream != nullptr && SDL_ResumeAudioStreamDevice(stream)) {
+			for (int i = 0; i < 40 && card < 0 && !m_stop; i++) {
+				SDL_Delay(10);
+				int found = 0;
+				for (const int c: Running()) {
+					if (std::find(before.begin(), before.end(), c) == before.end()) {
+						card = c;
+						found++;
+					}
+				}
+				if (found > 1) { // something else started as well: not told apart
+					card = -1;
+					break;
+				}
+			}
+		}
+		SDL_DestroyAudioStream(stream);
+		return card;
+	}
+	void Look(const std::vector<SDL_AudioDeviceID>& devices) {
+		for (const auto device: devices) {
+			if (m_stop) {
+				break;
+			}
+			const int       card = CardOf(device);
+			std::lock_guard lock(m_mutex);
+			auto&           known = m_cards[device];
+			known.card            = card;
+			known.tries++;
+			LOGF("DualSenseHaptics: sound device %u is card %d%s\n", device, card, card < 0 ? " (not known)" : "");
+		}
+		std::lock_guard lock(m_mutex);
+		m_next = SDL_GetTicks() + 6000; // a device that ran already is told apart once the sound server has let it go (5 s)
+		m_busy = false;
+	}
+#endif
+	std::mutex                         m_mutex, m_thread_mutex; // m_mutex: the members below
+	std::map<SDL_AudioDeviceID, Known> m_cards;
+	std::thread                        m_thread;
+	[[maybe_unused]] bool              m_busy = false;
+	[[maybe_unused]] uint64_t          m_next = 0;
+	std::atomic<bool>                  m_stop {false};
+};
+DeviceCards g_device_cards;
 
 void ApplyRumble(bool force = false) { // Caller holds g_mutex; no calls into Audio or Controller.
 	SDL_LockJoysticks();
@@ -137,8 +399,9 @@ void SelectController(int controller) {
 }
 
 bool RouteSpeaker(int controller, bool speaker) { // Caller holds g_mutex.
-	// Route the right channel to the speaker and mute the headphones with the values Linux uses
-	// without headphones (output report 0x02). Plugged-in headphones are not checked.
+	// When speaker is true (no 3.5 mm headphones plugged in), route the right channel to the
+	// internal speaker and mute the headphones with the values Linux uses (output report 0x02).
+	// When false, leave the headphones unmuted without the internal speaker preamp.
 	std::array<uint8_t, 38> report {};
 	report[0] = 0x80; // Audio control valid
 	if (speaker) {
@@ -160,18 +423,32 @@ bool RouteSpeaker(int controller, bool speaker) { // Caller holds g_mutex.
 	return routed;
 }
 
-bool SelectSpeaker(int controller) { // Caller holds g_mutex; -1 restores headphone routing.
-	if (g_speaker_controller == controller) {
+bool SelectSpeaker(int controller, bool headphones = false) { // Caller holds g_mutex; -1 restores headphone routing.
+	if (controller == -1) {
+		if (g_speaker_controller != -1) {
+			RouteSpeaker(g_speaker_controller, false);
+		}
+		g_speaker_controller      = -1;
+		g_speaker_headphones      = false;
+		g_speaker_headphone_check = 0;
 		return true;
 	}
-	if (g_speaker_controller != -1) {
+	if (g_speaker_controller == controller && g_speaker_headphones == headphones) {
+		g_speaker_headphone_check = SDL_GetTicks() + HEADPHONE_CHECK_MS;
+		return true;
+	}
+	if (g_speaker_controller != -1 && g_speaker_controller != controller) {
 		RouteSpeaker(g_speaker_controller, false);
 	}
-	g_speaker_controller = -1;
-	if (controller != -1 && !RouteSpeaker(controller, true)) {
+	if (!RouteSpeaker(controller, !headphones)) {
+		g_speaker_controller      = -1;
+		g_speaker_headphones      = false;
+		g_speaker_headphone_check = 0;
 		return false;
 	}
-	g_speaker_controller = controller;
+	g_speaker_controller      = controller;
+	g_speaker_headphones      = headphones;
+	g_speaker_headphone_check = SDL_GetTicks() + HEADPHONE_CHECK_MS;
 	return true;
 }
 
@@ -246,31 +523,37 @@ bool IsWireless(int controller) {
 	return wireless;
 }
 
-bool CanUseDevice(int controller) {
-	// SDL exposes no portable association between a gamepad and its USB audio endpoint.
-	// Require one wired DualSense; guessing with multiple pads could play on the wrong one.
+// The wired DualSenses, and whether `controller` is one of them.
+int WiredDualSenses(int controller, bool* found) {
 	SDL_LockJoysticks();
-	int   count                 = 0;
-	auto* pads                  = SDL_GetGamepads(&count);
-	int   wired_dualsense_count = 0;
-	bool  found                 = false;
+	int   count  = 0;
+	auto* pads   = SDL_GetGamepads(&count);
+	int   number = 0;
+	*found       = false;
 	for (int i = 0; i < count; i++) {
 		auto* candidate = SDL_GetGamepadFromID(pads[i]);
 		if (candidate != nullptr && SDL_GetGamepadTypeForID(pads[i]) == SDL_GAMEPAD_TYPE_PS5 &&
 		    SDL_GetGamepadConnectionState(candidate) == SDL_JOYSTICK_CONNECTION_WIRED) {
-			wired_dualsense_count++;
-			found |= pads[i] == static_cast<SDL_JoystickID>(controller);
+			number++;
+			*found |= pads[i] == static_cast<SDL_JoystickID>(controller);
 		}
 	}
 	SDL_free(pads);
 	SDL_UnlockJoysticks();
-	return found && wired_dualsense_count == 1;
+	return number;
 }
 
-SDL_AudioDeviceID FindDevice() {
-	int               count   = 0;
-	auto*             devices = SDL_GetAudioPlaybackDevices(&count);
-	SDL_AudioDeviceID device  = 0;
+bool CanUseDevice(int controller) {
+	bool found = false;
+	(void)WiredDualSenses(controller, &found);
+	return found;
+}
+
+// The sound device of this wired pad; 0: none, or it cannot be told from another pad's (yet: *pending).
+SDL_AudioDeviceID FindDevice(int controller, bool* pending) {
+	int                            count   = 0;
+	auto*                          devices = SDL_GetAudioPlaybackDevices(&count);
+	std::vector<SDL_AudioDeviceID> matches;
 	for (int i = 0; i < count; i++) {
 		const char*   name = SDL_GetAudioDeviceName(devices[i]);
 		SDL_AudioSpec spec {};
@@ -280,15 +563,22 @@ SDL_AudioDeviceID FindDevice() {
 		     SDL_strcasestr(name, "Wireless Controller") != nullptr);
 		if (is_dualsense_name &&
 		    SDL_GetAudioDeviceFormat(devices[i], &spec, nullptr) && spec.channels == 4) {
-			if (device != 0) {
-				device = 0; // Multiple matching endpoints cannot be associated reliably either.
-				break;
-			}
-			device = devices[i];
+			matches.push_back(devices[i]);
 		}
 	}
 	SDL_free(devices);
-	return device;
+	*pending = false;
+	if (matches.empty()) {
+		return 0;
+	}
+	bool found = false;
+	if (WiredDualSenses(controller, &found) == 1 && matches.size() == 1) {
+		g_device_cards.Note(matches[0], controller);
+		return matches[0];
+	}
+	// Several pads or several devices: only the one whose card is this pad's. Guessing could play on another player's pad.
+	const int card = PadSoundCard(controller);
+	return card < 0 ? 0 : g_device_cards.Find(matches, card, pending);
 }
 
 void RefreshDevice(Stream* stream, int controller, bool wireless) {
@@ -302,8 +592,9 @@ void RefreshDevice(Stream* stream, int controller, bool wireless) {
 	if (stream->bluetooth != nullptr || now < stream->next_check) {
 		return;
 	}
-	stream->next_check = now + 2000;
-	const auto device  = wireless ? 0 : FindDevice();
+	bool       pending = false;
+	const auto device  = wireless ? 0 : FindDevice(controller, &pending);
+	stream->next_check = now + (pending ? 100 : 2000);
 	if (stream->device == device && stream->sdl != nullptr) {
 		return;
 	}
@@ -328,9 +619,10 @@ void RefreshDevice(Stream* stream, int controller, bool wireless) {
 		        actual.channels == 4 && SDL_ResumeAudioStreamDevice(sdl);
 	}
 	if (ready) {
+		const bool headphones = stream->speaker && !wireless && HeadphonesConnected(controller);
 		Common::LockGuard lock(g_mutex);
 		if (stream->speaker) {
-			ready = SelectSpeaker(controller);
+			ready = SelectSpeaker(controller, headphones);
 			if (ready) {
 				g_speaker_streams[controller]++;
 			}
@@ -422,6 +714,32 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	if (frames == 0) {
 		return 0;
 	}
+	if (!stream->speaker && controller == Controller::GetActiveControllerId() && Controller::HeadsetPadsInUse()) {
+		// The headset's controllers take vibrations of a strength and a frequency, no sound: each piece of it becomes one a hand.
+		auto& piece = stream->shaped;
+		piece.resize(static_cast<size_t>(frames) * 2);
+		for (uint32_t frame = 0; frame < frames; frame++) {
+			for (uint32_t ch = 0; ch < 2; ch++) {
+				const auto src_ch = channels == 1 ? 0 : ch;
+				const auto index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
+				piece[static_cast<size_t>(frame) * 2 + ch] = (is_float ? static_cast<const float*>(data)[index] : static_cast<const int16_t*>(data)[index] / 32768.0f) *
+				                                            (volume[src_ch] / 32768.0f) * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
+			}
+		}
+		// KYTY_VR_HAPTICS_DUMP=<file>: the haptic sound as it came, 32 bit float stereo (test).
+		static FILE* const dump = [] {
+			const char* path = SDL_getenv("KYTY_VR_HAPTICS_DUMP");
+			return path != nullptr && path[0] != '\0' ? std::fopen(path, "wb") : nullptr;
+		}();
+		if (dump != nullptr) {
+			(void)std::fwrite(piece.data(), sizeof(float), piece.size(), dump);
+			(void)std::fflush(dump);
+		}
+		const auto left  = stream->shapers[0].Add(piece.data(), frames, 2, static_cast<float>(stream->freq));
+		const auto right = stream->shapers[1].Add(piece.data() + 1, frames, 2, static_cast<float>(stream->freq));
+		Vr::OpenXrVibrateSound({left.strength, left.hz}, {right.strength, right.hz});
+		gain = 0.0f; // the machine's own pad lies on the table: it gets silence, and the title its usual pace
+	}
 	const bool is_dualsense = IsDualSenseId(controller);
 	// The DualSense backend drives one pad, player 1's. Another player's DualSense gets no haptic audio (a vibration port
 	// plays nowhere, a speaker port on the main output); before, it played on player 1's pad. Steam Controllers (2026)
@@ -492,8 +810,14 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 				peak[ch] = std::max(peak[ch], std::fabs(value));
 			}
 		}
-		const auto to_motor = [](float v) {
-			return static_cast<uint16_t>(std::clamp(v * 2.0f, 0.0f, 1.0f) * 65535.0f);
+		const bool wireless = IsWireless(controller);
+		const auto to_motor = [wireless](float v) {
+			const float level = std::clamp(v * 2.0f, 0.0f, 1.0f);
+			if (wireless) {
+				constexpr float steps = MOTOR_LEVELS - 1;
+				return static_cast<uint16_t>(std::round(level * steps) / steps * 65535.0f);
+			}
+			return static_cast<uint16_t>(level * 65535.0f);
 		};
 		const uint16_t low  = to_motor(peak[0]);
 		const uint16_t high = to_motor(peak[1]);
@@ -504,7 +828,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 			const auto now    = SDL_GetTicks();
 			const bool silent = low == 0 && high == 0;
 			const bool was_on = stream->motor_low != 0 || stream->motor_high != 0;
-			if (silent ? !was_on : now - stream->motor_ms < MOTOR_MIN_MS) {
+			if (silent ? !was_on : now - stream->motor_ms < (wireless ? MOTOR_MIN_MS_WIRELESS : MOTOR_MIN_MS)) {
 				return static_cast<uint64_t>(frames) * 1000000 / stream->freq;
 			}
 			stream->motor_low  = low;
@@ -530,10 +854,16 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		return 0;
 	}
 	if (stream->speaker) {
-		bool routed;
+		bool need_check = false;
 		{
 			Common::LockGuard lock(g_mutex);
-			routed = SelectSpeaker(controller);
+			need_check = g_speaker_controller != controller || SDL_GetTicks() >= g_speaker_headphone_check;
+		}
+		bool routed = true;
+		if (need_check) {
+			const bool headphones = !wireless && HeadphonesConnected(controller);
+			Common::LockGuard lock(g_mutex);
+			routed = SelectSpeaker(controller, headphones);
 		}
 		if (!routed) {
 			CloseDevice(stream);
@@ -564,9 +894,9 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		}
 	}
 	// The DualSense has one mono speaker, fed from the right channel of the speaker pair (RouteSpeaker). Titles fill
-	// a stereo speaker port differently: the open-world title writes its phone and police scanner audio to the left side only and
-	// leaves the right one silent, so the speaker stayed mute. A block whose right side is silent while the left one is
-	// not plays the left one on both; a title that feeds the right side (ASTRO BOT) is unchanged.
+	// a stereo speaker port differently: some write their phone and police scanner audio to the left side only and
+	// leave the right one silent, so the speaker stayed mute. A block whose right side is silent while the left one is
+	// not plays the left one on both; a title that feeds the right side is unchanged.
 	constexpr float kSilent = 1.0f / 65536;
 	if (stream->speaker && peak[1] <= kSilent && peak[0] > kSilent) {
 		for (uint32_t frame = 0; frame < frames; frame++) {
@@ -623,6 +953,7 @@ bool SetVibration(int controller, uint8_t large_motor, uint8_t small_motor, uint
 void Shutdown() {
 	SteamGrip::Shutdown();
 	DualSenseBluetooth::Shutdown();
+	g_device_cards.Stop();
 	Common::LockGuard lock(g_mutex);
 	SelectController(-1);
 	SelectSpeaker(-1);

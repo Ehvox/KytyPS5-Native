@@ -8,6 +8,8 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 namespace Libs::LibKernel::FileSystem {
 
@@ -54,8 +56,33 @@ struct Lifecycle {
 
 void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only = false);
 void                  Umount(const std::string& folder_or_point);
+// The folder development tools give a title for its own logs, /devlog/app: `folder` with everything in it deleted, writable, and taking at
+// most `max_bytes` of writes in a run; the write that would go over gets ENOSPC, as on a full disk. False: the folder cannot be made.
+// 64 MiB: an hour of text at 18 KiB a second, and little enough for a slow drive that a game streams from at the same time.
+inline constexpr uint64_t DevLogMaxBytes = uint64_t {64} << 20u;
+bool MountDevLog(const std::filesystem::path& folder, uint64_t max_bytes = DevLogMaxBytes);
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);
+
+// An overlay for one mount point (KYTY_APP0_OVERLAY, emulator.cpp): a host folder that mirrors the mounted
+// folder's or archive's paths. A file in it is resolved in place of the mounted one of the same path (ASCII case
+// ignored, as archive and folder mounts do), a file or folder only in it is added, also to directory listings, and
+// all of it is read-only to the guest. The folder is scanned once, here, into a fixed sorted table of at most
+// OverlayMaxEntries files and folders; a larger one, or one that cannot be read, is refused whole and the mount
+// stays as it was. Mounting the point again drops its overlay. Nothing in the mounted folder can be hidden.
+inline constexpr size_t OverlayMaxEntries = 4096;
+struct OverlayFile {
+	std::string path; // below the mount point, as the overlay folder spells it
+	uint64_t    size;
+	bool        replaces; // false: the mounted folder has no such file, the overlay adds it
+};
+struct OverlayResult {
+	bool                     applied = false;
+	std::string              error;   // why not, when not applied
+	std::vector<OverlayFile> files;   // every file the guest now gets from the overlay
+	std::vector<std::string> skipped; // entries left out, each with its reason
+};
+OverlayResult MountOverlay(const std::filesystem::path& folder, const std::string& point);
 
 // KYTY_LOG_OPEN=1 (diagnostics): guest path lookups (open, stat, APR resolve) and their failures go
 // to stderr with the time.
@@ -63,7 +90,8 @@ bool LogOpenEnabled();
 void LogOpen(const char* what, const char* guest_path, const char* fmt, ...)
     KYTY_FORMAT_PRINTF(3, 4);
 // Stats a resolved host path; a directory's size is its packed dirent size.
-int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb);
+// guest_path, when the caller has it, lets a directory's size count what an overlay adds to it.
+int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb, const char* guest_path = nullptr);
 // Returns whether d is an open file, directory or device descriptor.
 bool                  IsOpenDescriptor(int d);
 

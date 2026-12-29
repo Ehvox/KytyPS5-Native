@@ -2,6 +2,7 @@
 #include <SDL3/SDL_main.h>
 
 #include "common/emulatorConfig.h"
+#include "common/appOverlay.h"
 #include "common/archive.h"
 #include "common/file.h"
 #include "ArchiveTestFixture.h"
@@ -224,6 +225,13 @@ void TestMutexHandoff() {
   Check(signals.install(30, reinterpret_cast<void *>(ParkMutexWaiter)) == OK,
         "install mutex test signal");
 
+  // KYTY_GUEST_MUTEX_FAST=1 (pthread.cpp, opt-in since 048d11e66): waiters are not starving when they queue, so an
+  // unlock frees the mutex and another thread may take it first (barging). Off (the default): every waiter is starving
+  // from the start, so an unlock hands the mutex to the first waiter in order. The checks below follow the mode the
+  // process runs in; dev-build runs this test in both.
+  const char *fast_env = std::getenv("KYTY_GUEST_MUTEX_FAST");
+  const bool fast = fast_env != nullptr && fast_env[0] == '1';
+
   PthreadMutexattr attr = nullptr;
   Check(PthreadMutexattrInit(&attr) == OK && PthreadMutexattrSettype(&attr, 2) == OK,
         "create recursive mutex attributes");
@@ -245,11 +253,17 @@ void TestMutexHandoff() {
     Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
               PthreadMutexUnlock(&mutex) == OK,
           "partial recursive unlock retains ownership");
-    // The last unlock frees the mutex and wakes the first waiter; a thread that gets there first takes it, also
-    // while waiters queue. These waiters are parked in the signal handler and not starving, so there is no handoff.
-    Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
-              PthreadMutexUnlock(&mutex) == OK,
-          "unlock frees the mutex while non-starving waiters queue");
+    if (fast) {
+      // The last unlock frees the mutex and wakes the first waiter; a thread that gets there first takes it, also
+      // while waiters queue. These waiters are parked in the signal handler and not starving, so there is no handoff.
+      Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
+                PthreadMutexUnlock(&mutex) == OK,
+            "unlock frees the mutex while non-starving waiters queue");
+    } else {
+      // The last unlock hands the mutex to the first waiter, which owns it while still parked in the signal handler.
+      Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == KERNEL_ERROR_EBUSY,
+            "unlock hands the mutex to the first queued waiter");
+    }
     for (auto &waiter : waiters) {
       if (&waiter == &waiters[timed]) {
         continue;
@@ -279,11 +293,17 @@ void TestMutexHandoff() {
   Check(PthreadCancel(waiter.thread) == OK, "cancel queued mutex waiter");
   waiter.resume = 1;
   ParkInLockWait(signals, waiter);
-  // Cancellation is deferred, so the canceled waiter stays queued. It is not starving, so the unlock frees the
-  // mutex and the main thread can take it and give it back; the waiter takes it once it runs again (checked below).
-  Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
-            PthreadMutexUnlock(&mutex) == OK,
-        "canceled waiter stays queued while the freed mutex can be taken");
+  // Cancellation is deferred, so the canceled waiter stays queued. Fast mode: it is not starving, so the unlock frees
+  // the mutex and the main thread can take it and give it back. Default: the unlock hands it to the waiter. Either
+  // way the waiter holds it once it runs again (checked below).
+  if (fast) {
+    Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
+              PthreadMutexUnlock(&mutex) == OK,
+          "canceled waiter stays queued while the freed mutex can be taken");
+  } else {
+    Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == KERNEL_ERROR_EBUSY,
+          "unlock hands the mutex to the canceled, still queued waiter");
+  }
   waiter.release = true;
   waiter.resume = 2;
   void *result = nullptr;
@@ -460,6 +480,40 @@ void TestExitedThreadLifetime() {
         "canceling a joined thread leaves its successor running");
 }
 
+std::atomic<int> specific_freed{0};
+void KYTY_SYSV_ABI FreeSpecific(void *value) {
+  specific_freed += static_cast<int>(reinterpret_cast<uintptr_t>(value));
+}
+void *KYTY_SYSV_ABI SetSpecificAndExit(void *arg) {
+  using namespace Libs::LibKernel;
+  const auto key = *static_cast<PthreadKey *>(arg);
+  if (PthreadGetspecific(key) != nullptr || PthreadSetspecific(key, reinterpret_cast<void *>(40)) != OK ||
+      PthreadGetspecific(key) != reinterpret_cast<void *>(40)) {
+    return arg;
+  }
+  return nullptr;
+}
+
+void TestThreadSpecificValues() {
+  using namespace Libs::LibKernel;
+  PthreadKey key = -1;
+  Check(PthreadKeyCreate(&key, FreeSpecific) == OK && PthreadGetspecific(key) == nullptr,
+        "a new key has no value");
+  Check(PthreadSetspecific(key, reinterpret_cast<void *>(2)) == OK, "set this thread's value");
+  Pthread thread = nullptr;
+  auto attr = AttrWithOwnStack();
+  void *result = &key;
+  Check(PthreadCreate(&thread, &attr, SetSpecificAndExit, &key, "Specific") == OK &&
+            PthreadJoin(thread, &result) == OK && result == nullptr,
+        "another thread starts without a value and keeps its own");
+  Check(specific_freed == 40 && PthreadGetspecific(key) == reinterpret_cast<void *>(2),
+        "its end calls the destructor once and leaves this thread's value");
+  Check(PthreadKeyDelete(key) == OK && PthreadGetspecific(key) == nullptr, "a deleted key has no value");
+  PthreadKey next = -1;
+  Check(PthreadKeyCreate(&next, nullptr) == OK && PthreadGetspecific(next) == nullptr && PthreadKeyDelete(next) == OK,
+        "nor has the next one made");
+}
+
 class TempDirectory {
 public:
   TempDirectory() {
@@ -557,7 +611,7 @@ void TestPosixRename(const std::filesystem::path &root) {
   Loader::SymbolDatabase symbols;
   Libs::InitLibKernel_1(&symbols);
   const auto* symbol = symbols.Find(
-      {"NN01qLRhiqU", "Posix", 1, "libkernel", 1, 1, Loader::SymbolType::Func});
+      {"NN01qLRhiqU", "libkernel", 1, "libkernel", 1, 1, Loader::SymbolType::Func}); // registered in libkernel's block
   Check(symbol != nullptr, "POSIX rename export resolves");
   const auto rename =
       reinterpret_cast<int (KYTY_SYSV_ABI *)(const char*, const char*)>(symbol->vaddr);
@@ -794,30 +848,21 @@ void TestAddContent(const std::filesystem::path& root) {
   std::array<char, 32> init {}, boot {};
   Check(initialize(init.data(), boot.data()) == OK, "initialize add-on entitlements");
   uint32_t count = 0;
-  Check(list(0, nullptr, 0, &count) == OK && count == 68,
-        "query existing and detected add-ons together");
-  Check(list(0, nullptr, 1, &count) == OK && count == 68,
+  Check(list(0, nullptr, 0, &count) == OK && count == 65, "query the detected add-ons");
+  Check(list(0, nullptr, 1, &count) == OK && count == 65,
         "count-only query ignores output capacity");
-  Check(list(1, nullptr, 0, &count) == OK && count == 68,
+  Check(list(1, nullptr, 0, &count) == OK && count == 65,
         "existing service-label handling remains unchanged");
   std::array<Info, 5> info {};
   info[4].package_type = 99;
-  Check(list(0, info.data(), 4, &count) == OK && count == 68 && info[4].package_type == 99,
+  Check(list(0, info.data(), 4, &count) == OK && count == 65 && info[4].package_type == 99,
         "truncated entitlement list reports total and respects output capacity");
-  constexpr std::array<const char*, 3> existing {"85y-je", "5d5c48", "_mtqu6"};
   Info single {};
-  for (size_t i = 0; i < existing.size(); ++i) {
-    Check(std::strcmp(info[i].label.data, existing[i]) == 0 &&
-              info[i].package_type == 3 && info[i].download_status == 4 &&
-              get(1, &info[i].label, &single) == OK &&
-              std::memcmp(&single, &info[i], sizeof(single)) == 0,
-          "GTA V entitlements retain their order, metadata, and individual lookups");
-  }
-  Check(std::strcmp(info[3].label.data, label(0).c_str()) == 0 &&
-            info[3].package_type == 2 && info[3].download_status == 4 &&
-            get(0, &info[3].label, &single) == OK &&
-            std::memcmp(&single, &info[3], sizeof(single)) == 0,
-        "detected add-ons follow existing entitlements with matching individual lookups");
+  Check(std::strcmp(info[0].label.data, label(0).c_str()) == 0 &&
+            info[0].package_type == 2 && info[0].download_status == 4 &&
+            get(0, &info[0].label, &single) == OK &&
+            std::memcmp(&single, &info[0], sizeof(single)) == 0,
+        "detected add-ons have matching individual lookups");
   Label missing {};
   std::memcpy(missing.data, "MISSING000000000", 16);
   MountPoint point {};
@@ -827,11 +872,11 @@ void TestAddContent(const std::filesystem::path& root) {
   Check(mount(0, nullptr, &point) == static_cast<int>(0x80d90002u) &&
             list(0, nullptr, 0, nullptr) == static_cast<int>(0x817d0002u),
         "null add-on parameters return parameter errors");
-  Check(mount(0, &info[3].label, &point) == OK &&
+  Check(mount(0, &info[0].label, &point) == OK &&
             !std::string_view(point.data).ends_with('/'),
         "mount owned add-on without trailing slash");
   MountPoint repeated {};
-  Check(mount(0, &info[3].label, &repeated) == static_cast<int>(0x80d90003u),
+  Check(mount(0, &info[0].label, &repeated) == static_cast<int>(0x80d90003u),
         "duplicate mount reports BUSY");
   const std::string mounted_file = std::string(point.data) + "/payload.txt";
   const int fd = FileSystem::KernelOpen(mounted_file.c_str(), 0, 0);
@@ -873,14 +918,14 @@ void TestAddContent(const std::filesystem::path& root) {
       Common::ParseAddContent("LICENSE000000001=" + Common::PathToString(user_dir));
   Check(licensed && replaced && duplicate, "user add-ons parse with and without extra data");
   Loader::AddContentLoad(folder, {*duplicate, *licensed, *replaced}, "PPSA11111");
-  Check(list(0, nullptr, 0, &count) == OK && count == 69,
+  Check(list(0, nullptr, 0, &count) == OK && count == 66,
         "user add-ons replace detected labels and append new ones");
   Label user {};
   std::memcpy(user.data, "LICENSE000000001", 17);
   Check(get(0, &user, &single) == OK && single.package_type == 3 && single.download_status == 0 &&
             mount(0, &user, &point) == static_cast<int>(0x80d90005u),
         "last entry of a label wins and a license-only add-on has no extra data to mount");
-  Check(mount(0, &info[3].label, &point) == OK, "user add-on mounts its extra data");
+  Check(mount(0, &info[0].label, &point) == OK, "user add-on mounts its extra data");
   const std::string user_file = std::string(point.data) + "/payload.txt";
   const int user_fd = FileSystem::KernelOpen(user_file.c_str(), 0, 0);
   std::array<char, 12> user_payload {};
@@ -892,13 +937,7 @@ void TestAddContent(const std::filesystem::path& root) {
         "user add-on replaces the detected folder of its label");
 
   Loader::AddContentLoad(folder / "missing", {}, "PPSA11111");
-  Check(list(0, info.data(), 4, &count) == OK && count == 3,
-        "missing add-ons folder retains GTA V entitlements");
-  for (size_t i = 0; i < existing.size(); ++i) {
-    Check(std::strcmp(info[i].label.data, existing[i]) == 0 &&
-              get(0, &info[i].label, &single) == OK,
-          "GTA V entitlement lookup works without detected add-ons");
-  }
+  Check(list(0, info.data(), 4, &count) == OK && count == 0, "a missing add-ons folder has none");
 }
 
 void TestSaveOpenVisibility() {
@@ -1429,6 +1468,200 @@ void CheckUnmappedPaths(const std::filesystem::path &root) {
             !std::filesystem::exists(root / "unmapped-create"),
         "rename to an unmapped destination preserves the source");
   FileSystem::Umount("/app0");
+}
+
+std::string ReadGuestFile(const std::string &path) {
+  const int fd = FileSystem::KernelOpen(path.c_str(), 0, 0);
+  if (fd < 3) {
+    return "<open failed>";
+  }
+  std::string text(4096, '\0');
+  const auto got = FileSystem::KernelRead(fd, text.data(), text.size());
+  FileSystem::KernelClose(fd);
+  text.resize(got > 0 ? static_cast<size_t>(got) : 0);
+  return text;
+}
+
+// The names in a guest directory, without the "." and ".." a host folder lists.
+std::vector<std::string> ListGuestDirectory(const std::string &path, bool *dots = nullptr) {
+  std::vector<std::string> names;
+  const int fd = FileSystem::KernelOpen(path.c_str(), 0, 0);
+  if (fd < 3) {
+    return names;
+  }
+  const auto end = FileSystem::KernelLseek(fd, 0, 2);
+  std::vector<char> raw(end > 0 ? static_cast<size_t>(end) : 0);
+  if (!raw.empty() && FileSystem::KernelLseek(fd, 0, 0) == 0 &&
+      FileSystem::KernelRead(fd, raw.data(), raw.size()) == end) {
+    for (size_t offset = 0; offset + 8 <= raw.size();) {
+      uint16_t reclen = 0;
+      std::memcpy(&reclen, raw.data() + offset + 4, sizeof(reclen));
+      if (reclen == 0) {
+        break;
+      }
+      std::string name(raw.data() + offset + 8, static_cast<uint8_t>(raw[offset + 7]));
+      if (name == "." || name == "..") {
+        if (dots != nullptr) {
+          *dots = true;
+        }
+      } else {
+        names.push_back(std::move(name));
+      }
+      offset += reclen;
+    }
+  }
+  FileSystem::KernelClose(fd);
+  return names;
+}
+
+void WriteHostFile(const std::filesystem::path &path, std::string_view text) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+}
+
+// FileSystem::MountOverlay on one game (an archive root or a folder with the archive fixture's layout).
+void CheckOverlayOn(const std::filesystem::path &game, const std::filesystem::path &overlay,
+                    const std::vector<uint8_t> &payload, const std::string &eboot_name) {
+  constexpr int Missing = Libs::LibKernel::KERNEL_ERROR_ENOENT;
+  const auto count = [](const std::vector<std::string> &names, std::string_view name) {
+    return std::count_if(names.begin(), names.end(), [&](const std::string &n) {
+      return Common::EqualNoCase(n, std::string(name));
+    });
+  };
+  WriteHostFile(overlay / eboot_name, "patched eboot");
+  WriteHostFile(overlay / "assets" / "extra.bin", "extra");
+  WriteHostFile(overlay / "newdir" / "n.bin", "new");
+  WriteHostFile(overlay / ArchiveTests::LongFilename / "x.bin", "under a file");
+
+  FileSystem::Mount(game, "/app0", true);
+  FileSystem::FileStat plain_root{}, stat{};
+  Check(FileSystem::KernelStat("/app0/", &plain_root) == OK, "stat the game's root");
+  Check(ReadGuestFile("/app0/eboot.bin") == ArchiveTests::Eboot, "read the game's eboot.bin");
+  Check(FileSystem::KernelOpen("/app0/assets/extra.bin", 0, 0) == Missing &&
+            ListGuestDirectory("/app0/assets") == std::vector<std::string>{"subdir"} &&
+            count(ListGuestDirectory("/app0"), "newdir") == 0,
+        "without an overlay the mount is the game alone");
+  const auto none = FileSystem::MountOverlay(overlay.parent_path() / "absent.overlay", "/app0");
+  Check(!none.applied && !none.error.empty() && none.files.empty() &&
+            ReadGuestFile("/app0/eboot.bin") == ArchiveTests::Eboot,
+        "a missing overlay folder is reported and changes nothing");
+
+  const auto result = FileSystem::MountOverlay(overlay, "/app0");
+  Check(result.applied && result.error.empty() && result.files.size() == 3 &&
+            result.skipped.size() == 1,
+        "the overlay reports its three files and the one entry it left out");
+  Check(result.files.size() == 3 && result.files[0].path == "assets/extra.bin" &&
+            !result.files[0].replaces && result.files[0].size == 5 &&
+            result.files[1].path == eboot_name && result.files[1].replaces &&
+            result.files[1].size == 13 && result.files[2].path == "newdir/n.bin" &&
+            !result.files[2].replaces,
+        "the report says which files replace and which are added");
+
+  Check(FileSystem::GetRealFilename("/app0/EBOOT.BIN") == overlay / eboot_name &&
+            ReadGuestFile("/app0/eboot.bin") == "patched eboot" &&
+            FileSystem::KernelStat("/app0/eboot.bin", &stat) == OK && stat.st_size == 13,
+        "an overlaid file resolves to the overlay and reads its bytes");
+  const auto data = ReadGuestFile("/app0/assets/subdir/data.bin");
+  Check(data.size() == 4096 && std::equal(data.begin(), data.end(), payload.begin(),
+                                          [](char a, uint8_t b) { return static_cast<uint8_t>(a) == b; }),
+        "a file the overlay does not have reads the game's bytes");
+  const auto assets = ListGuestDirectory("/app0/assets");
+  Check(ReadGuestFile("/app0/assets/extra.bin") == "extra" && assets.size() == 2 &&
+            count(assets, "extra.bin") == 1 && count(assets, "subdir") == 1,
+        "a file only in the overlay is listed once and readable");
+  const auto root = ListGuestDirectory("/app0");
+  Check(count(root, "eboot.bin") == 1 && count(root, "newdir") == 1 &&
+            count(root, "assets") == 1 && count(root, ArchiveTests::LongFilename) == 1,
+        "the root lists a replaced file once and the overlay's new folder");
+  bool game_dots = false, overlay_dots = false;
+  Check(FileSystem::KernelStat("/app0/newdir", &stat) == OK && (stat.st_mode & 0040000u) != 0 &&
+            ListGuestDirectory("/app0/newdir", &overlay_dots) == std::vector<std::string>{"n.bin"} &&
+            ReadGuestFile("/app0/newdir/n.bin") == "new",
+        "a folder only in the overlay is a directory with its file");
+  Check(ListGuestDirectory("/app0/assets", &game_dots).size() == 2 && game_dots == overlay_dots,
+        "a folder only in the overlay lists . and .. exactly when the game's folders do");
+  Check(FileSystem::KernelStat("/app0/", &stat) == OK && stat.st_size >= plain_root.st_size,
+        "the root's size counts the merged listing");
+  Check(ReadGuestFile("/app0/" + ArchiveTests::LongFilename) == ArchiveTests::Eboot &&
+            FileSystem::KernelOpen(("/app0/" + ArchiveTests::LongFilename + "/x.bin").c_str(), 0, 0) < 0,
+        "an overlay folder named as a file of the game is left out");
+  Check(FileSystem::KernelOpen("/app0/eboot.bin", 1, 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+            FileSystem::KernelOpen("/app0/newdir/n.bin", 2, 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+            ReadGuestFile("/app0/newdir/n.bin") == "new",
+        "overlay files are read-only to the guest");
+
+  FileSystem::Mount(game, "/app0", true);
+  Check(ReadGuestFile("/app0/eboot.bin") == ArchiveTests::Eboot &&
+            FileSystem::KernelOpen("/app0/assets/extra.bin", 0, 0) == Missing,
+        "mounting the point again drops the overlay");
+  FileSystem::Umount("/app0");
+}
+
+// KYTY_APP0_OVERLAY's mount: an archive and a folder dump, and the bound on the table.
+void CheckAppOverlay(const std::filesystem::path &root) {
+  std::vector<uint8_t> payload(2 * 64 * 1024 + 33);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<uint8_t>(i * 29 + 5);
+  }
+  const auto archive_dir = root / "overlay-archive";
+  std::filesystem::create_directories(archive_dir);
+  Check(ArchiveTests::CreateArchive(archive_dir / "game.zar", payload),
+        "create the archive for the overlay");
+  CheckOverlayOn(Common::MakeArchivePath(archive_dir / "game.zar"),
+                 archive_dir / "TEST00001.overlay", payload, "eboot.bin");
+
+  const auto folder = root / "overlay-folder" / "TEST00001";
+  WriteHostFile(folder / "eboot.bin", ArchiveTests::Eboot);
+  WriteHostFile(folder / "sce_sys" / "param.json", ArchiveTests::Param);
+  WriteHostFile(folder / ArchiveTests::LongFilename, ArchiveTests::Eboot);
+  WriteHostFile(folder / "assets" / "subdir" / "data.bin",
+                std::string_view(reinterpret_cast<const char *>(payload.data()), payload.size()));
+  // The overlay spells the name in another case: still the game's eboot.bin.
+  CheckOverlayOn(folder, root / "overlay-folder" / "TEST00001.overlay", payload, "Eboot.bin");
+
+  const auto big = root / "overlay-folder" / "big.overlay";
+  for (size_t i = 0; i <= FileSystem::OverlayMaxEntries; ++i) {
+    WriteHostFile(big / ("f" + std::to_string(i)), "x");
+  }
+  WriteHostFile(big / "eboot.bin", "patched eboot");
+  FileSystem::Mount(folder, "/app0", true);
+  const auto refused = FileSystem::MountOverlay(big, "/app0");
+  Check(!refused.applied && !refused.error.empty() && refused.files.empty() &&
+            ReadGuestFile("/app0/eboot.bin") == ArchiveTests::Eboot &&
+            FileSystem::KernelOpen("/app0/f0", 0, 0) == Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "an overlay over the bound is refused whole");
+  Check(!FileSystem::MountOverlay(big, "/nowhere").applied,
+        "an overlay needs a mounted point");
+  FileSystem::Umount("/app0");
+
+  // The emulator's own reads (common/appOverlay.h): the folder is named by the game's own param.json.
+  const auto zar_root = Common::MakeArchivePath(archive_dir / "game.zar");
+  const auto zar_overlay = archive_dir / "TEST00001.overlay";
+  WriteHostFile(zar_overlay / "sce_sys" / "Icon0.png", "icon");
+  ::unsetenv("KYTY_APP0_OVERLAY");
+  Check(Common::GameTitleId(zar_root) == "TEST00001" && Common::GameTitleId(folder) == "TEST00001" &&
+            Common::GameTitleId(root / "overlay-folder").empty(),
+        "the title ID comes from the game's own param.json");
+  Check(Common::AppOverlaySwitch() == 1 && Common::AppOverlayForGame(zar_root) == zar_overlay &&
+            Common::AppOverlayForGame(folder) == root / "overlay-folder" / "TEST00001.overlay" &&
+            Common::AppOverlayDir(archive_dir / "game.zar", "TEST00001") == zar_overlay &&
+            Common::AppOverlayDir(folder / "", "TEST00001") == root / "overlay-folder" / "TEST00001.overlay",
+        "the overlay folder lies beside the archive or the game folder, on by default");
+  Check(Common::AppOverlayFile(zar_overlay, "eboot.bin") == zar_overlay / "eboot.bin" &&
+            Common::AppOverlayFile(zar_overlay, "SCE_SYS/icon0.png") == zar_overlay / "sce_sys" / "Icon0.png" &&
+            Common::AppOverlayFile(zar_overlay, "sce_sys/param.json").empty() &&
+            Common::AppOverlayFile(zar_overlay, "assets").empty() &&
+            Common::AppOverlayFile(zar_overlay, "../game.zar").empty() &&
+            Common::AppOverlayFile({}, "eboot.bin").empty(),
+        "an overlay file is found with case ignored; folders, missing files and .. are not");
+  ::setenv("KYTY_APP0_OVERLAY", "0", 1);
+  Check(Common::AppOverlaySwitch() == 0 && Common::AppOverlayForGame(zar_root).empty(),
+        "KYTY_APP0_OVERLAY=0 turns the overlay off for the emulator's own reads");
+  ::setenv("KYTY_APP0_OVERLAY", "1", 1);
+  Check(Common::AppOverlaySwitch() == 2, "KYTY_APP0_OVERLAY=1 is on and asked for");
+  ::unsetenv("KYTY_APP0_OVERLAY");
 }
 
 // A folder mounted read-only at /app0 rejects mutations; /hostapp of the same folder stays writable.
@@ -1967,7 +2200,9 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
   constexpr std::array counter_comparisons {
       Comparison{1, 0, 0, 1}, Comparison{1, 0, 0, 1},
       Comparison{4, 0x7ffffffe, 0x7fffffff, 0x80000000},
-      Comparison{5, 0xffffffff, 0, 1}};
+      // A counter's 32 bits compare as a 64-bit value (libAmpr.cpp IsWaitSatisfied, superkeka aaf8860fe): 0x80000000 is
+      // greater than 0x7fffffff for the signed mode too (as signed 32-bit values it would be less and the wait would hold).
+      Comparison{5, 0x7fffffff, 0x7fffffff, 0x80000000}};
   for (const auto &comparison : counter_comparisons) {
     reset(1);
     auto *producer = buffers[0].header.data();
@@ -3183,6 +3418,7 @@ int main(int argc, char** argv) {
   TestSelfRaiseHoldsOtherRaises();
   TestThreadCreatedInHandlerTakesSignals();
   TestExitedThreadLifetime();
+  TestThreadSpecificValues();
   if (argc == 2 && std::string_view(argv[1]) == "--mutex-only") {
     subsystems.Destroy();
     std::printf("KernelFileSystemTests: mutex cases passed\n");
@@ -3210,6 +3446,7 @@ int main(int argc, char** argv) {
   CheckMountRoot(temporary.Path());
   CheckUnmappedPaths(temporary.Path());
   CheckArchiveMount(temporary.Path());
+  CheckAppOverlay(temporary.Path());
   CheckReadOnlyAppFolder(temporary.Path());
   CheckUnicodePaths(temporary.Path());
   CheckUnicodeLogPath(temporary.Path());

@@ -45,12 +45,22 @@ export interface State {
   games: Game[];
   gone: Record<string, { appid: number; own?: boolean }>;
   hdr: boolean;
+  // The PS5 user name games see: mode kyty | steam | custom; custom is the name typed into the user-name file (in use
+  // or set aside, "" when none); steam is the Steam name as it would be passed ("" when none is found).
+  user_name: { mode: string; custom: string; steam: string };
   // The other Decky plugins: `keep` is on when one is left running while a game plays (the others are turned off).
   plugins: { name: string; keep: boolean }[];
   // The refresh rate Kyty gives every game, in Hz: "60" (its default), "90" or "120".
   vblank: string;
   // The audio output's channels for every game: "auto" (what the device reports), "2", "6" or "8".
   audio: string;
+  // The console language for every game: "steam" (Steam's language, through the shortcut) or one of Kyty's codes.
+  language: string;
+  // KytyLink, the link to Kyty's headset app, for the whole system. kytylink_supported: the launch wrapper in use knows it.
+  // kytylink_library: Kyty finds the codec it needs.
+  kytylink: boolean;
+  kytylink_supported: boolean;
+  kytylink_library: boolean;
   kernel: { items: KernelItem[]; method: "files" | "rpm-ostree" | "limine" | "unsupported"; ours: boolean; reboot: boolean; all_ok: boolean };
   game_running: boolean;
 }
@@ -99,6 +109,15 @@ export interface GameInfo {
   vblank: string;
   // The game's own audio channels: "global" (the setting for every game), "auto", "2", "6" or "8".
   audio: string;
+  // The game's own console language: "global" (the setting for every game) or one of Kyty's codes.
+  language: string;
+  // The game finds a VR headset when one comes: "automatic" or "off". vr_title: the game supports VR, only then the row is shown
+  // (null: its executable was not looked at yet, findHeadset does; true as well when an older Kyty cannot say it).
+  // vr_supported: the launch wrapper in use knows the setting. vr_link: KytyLink is on, or the env file has a KYTY_VR_LINK; without either no headset comes.
+  vr: string;
+  vr_link: boolean;
+  vr_title: boolean | null;
+  vr_supported: boolean;
   // The in-game menu's file (menu/<title id>): "default" when it holds none, else game | hlx_fsr4 | hlx_dlss_e |
   // fsr3 | hlx_fsr4_full.
   upscaler: string;
@@ -113,36 +132,46 @@ export interface GameInfo {
   preset: string;
   preset_default: string;
   preset_supported: boolean;
-  // The presets offered for this game (what the wrapper in use applies; "dynamic": Ghost of Yotei's own scaling).
+  // The presets offered for this game (what the wrapper in use applies; "dynamic": the game's own scaling, with a mapped table of sizes).
   presets: string[];
+  // The height the game itself renders at, where its upscaler profile knows it (0: not); the presets then are named by their size.
+  preset_own: number;
+  // Its profile maps the game's table of sizes: a preset, and the title default's, holds with the game's own upscaler too.
+  size_table: boolean;
   // KYTY_UPSCALE_OUTPUT in the menu file ("default": none, 4K), with a wrapper that reads it (output_supported); the
   // heights offered with HLX and with the game's own upscaler.
   output: string;
   output_supported: boolean;
   outputs_hlx: string[];
   outputs_game: string[];
-  // FSR 3.1 (Kyty): offered with a Kyty that has it; its sharpening (KYTY_UPSCALER_SHARPNESS in the menu file,
+  // FSR 3.1.4 (Kyty): offered with a Kyty that has it; its sharpening (KYTY_UPSCALER_SHARPNESS in the menu file,
   // "default" when none: the game's choice, else off | 0.0 .. 1.0) with a wrapper that passes it.
   fsr3_supported: boolean;
   // HLX FSR 4 Full: offered with a Kyty, a wrapper and a HelixSR release that have it.
   hlx_full_supported: boolean;
   sharpness_supported: boolean;
   sharpness: string;
+  // The composite route's despeckle filter (KYTY_HLX_DESPECKLE in the menu file): "0", "2" or "default" (1).
+  despeckle_supported: boolean;
+  despeckle: string;
   // What the game's own upscaler is, from its upscaler profile: "TAA", "FSR3", or "" (not known).
   upscaler_game_kind: string;
-  // Post-processing: the wrapper reads KYTY_POSTFX_* from the menu file; those lines, the env file's, a LUT file.
+  // Post-processing: the wrapper reads KYTY_POSTFX_* from the menu file; those lines, the env file's pinned ones (which
+  // win), its unpinned ones without a menu line (what the game starts with), a LUT file.
   postfx_supported: boolean;
   postfx: Record<string, string>;
   postfx_env: Record<string, string>;
+  postfx_starts: Record<string, string>;
   postfx_lut: boolean;
-  // GTA VI graphics settings: that title, with a Kyty that has the engine.
+  // PPSA38500 graphics settings: that title, with a Kyty that has the engine.
   graphics_supported: boolean;
   // The Render resolution rows (Game / Scale / Fixed), KYTY_RENDER_RESOLUTION in the menu file: the title's backend
-  // ("gta": GTA VI 01.002.001 with its live render scale, the game's own TAA; "table": Ghost of Yotei's mapped table;
+  // ("live": PPSA38500 01.002.001 with its live render scale, the game's own TAA; "table": a mapped table of sizes;
   // "": none), whether the Kyty and wrapper in use take it, the menu file's value ("default": none, the title default;
   // else game | scale:<percent> | fixed:<height>), the steps offered, the game's own height where known (0: not
   // without the game running), whether the value is an upper limit (dynamic resolution), Yotei's title-default preset.
   rr_backend: string;
+  rr_second_mode: boolean; // "mode": the game has a Cinematic mode, which Scale leaves alone and Fixed changes too
   rr_supported: boolean;
   rr: string;
   rr_scales: number[];
@@ -150,17 +179,21 @@ export interface GameInfo {
   rr_ps5: number;
   rr_drs: boolean;
   rr_default: string;
+  // Saros: the Lowest row (",min:<height>" after the value in the menu file; `rr` is the value without it): offered with
+  // a Kyty that takes it, the floor (0: the game's own, rr_game_floor, capped at the upper limit), the heights offered.
+  rr_floor_supported: boolean;
+  rr_floor: number;
+  rr_floors: number[];
+  rr_game_floor: number;
   preset_versions: string[];
-  // KYTY_FLIP_RATE in the menu file: "default" when none, else title | 0 | 1 | 2.
+  // KYTY_FLIP_RATE in the menu file: "default" when none, else title | 0 | 40 | 1 | 2.
   flip_rate: string;
   flip_rate_default: string;
   // The refresh rate the game runs at (its own, else the global one), for the cap's fps; 0: the screen's.
   refresh_hz: number;
   // KYTY_UPSCALER / KYTY_FLIP_RATE set in the game's env file, which wins over the menu file.
   env_sets: Record<string, string>;
-  // The game's title-defaults turn native ray tracing on; rt: not switched off (KYTY_NATIVE_RT=0, env file).
-  rt_available: boolean;
-  rt: boolean;
+  env_starts?: Record<string, string>;
   // This game's HDR: "global" (the switch for all games, hdr_all), "on" or "off" (hdr/<title id>).
   hdr: string;
   hdr_all: boolean;
@@ -183,7 +216,7 @@ export interface Patch {
 // The patches the collection has for the game's version: "none" when it has none (`others` are the
 // versions it has some for), "offline" when it could not be reached and nothing was read before.
 export interface Patches {
-  state: "ready" | "none" | "offline";
+  state: "ready" | "none" | "offline" | "failed"; // (failed: the call itself, game.tsx readPatches)
   version: string;
   file: string;
   credits: string[];
@@ -204,6 +237,41 @@ export const latestRelease = callable<[channel?: Channel], Release>("latest_rele
 export const setChannel = callable<[channel: Channel], Release>("set_channel");
 export const installKyty = callable<[url: string, tag: string], Result>("install_kyty");
 export const rollbackKyty = callable<[], Result & { tag?: string }>("rollback_kyty");
+// MAKO FG's licence (main.py MAKO_LICENSE_URL; a test compares them): opened with a button, reachable with a pad (G25).
+export const MAKO_LICENSE_URL = "https://creativecommons.org/licenses/by-nc/4.0/";
+// MAKO FG's model (by Eugenio Segala, CC BY-NC 4.0): downloaded only after the user accepts its licence.
+export interface MakoModel {
+  installed: boolean;
+  ok: boolean;
+  version: string;
+  path: string;
+  source: string;
+  commit: string;
+  license_url: string;
+  size: number;
+}
+export const makoModelStatus = callable<[], MakoModel>("mako_model_status");
+export const installMakoModel = callable<[], Result>("install_mako_model");
+export const removeMakoModel = callable<[], Result>("remove_mako_model");
+// MAKO FG's own program (mako-fg-host, binary only, non-commercial terms) with its model files: the same shape.
+export const makoProgramStatus = callable<[], MakoModel>("mako_program_status");
+export const installMakoProgram = callable<[], Result>("install_mako_program");
+export const removeMakoProgram = callable<[], Result>("remove_mako_program");
+// HLX DLSS's set-up (main.py _hlx_dlss_status): built on this PC by HelixSR's setup from NVIDIA's DLSS DLL.
+export interface HlxDlss {
+  available: boolean;
+  installed: boolean;
+  running: boolean;
+  game_running: boolean;
+  job: "" | "running" | "done" | "failed" | "cancelled" | "stopped";
+  percent: number;
+  text: string;
+  time: string;
+  why: string;
+}
+export const hlxDlssStatus = callable<[], HlxDlss>("hlx_dlss_status");
+export const startHlxDlssSetup = callable<[], Result>("start_hlx_dlss_setup");
+export const cancelHlxDlssSetup = callable<[], Result>("cancel_hlx_dlss_setup");
 const installPlugin = callable<[url: string, tag: string], Result>("install_plugin");
 export const kernelApply = callable<[], Result>("kernel_apply");
 export const kernelRevert = callable<[], Result>("kernel_revert");
@@ -227,6 +295,7 @@ export const pcSetup = callable<[], Result>("pc_setup");
 export const pcUndo = callable<[], Result>("pc_undo");
 export const setGamesDir = callable<[path: string], void>("set_games_dir");
 export const setHdr = callable<[on: boolean], Result>("set_hdr");
+export const setUserName = callable<[mode: string, name?: string], Result & { name?: string }>("set_user_name");
 export const setPluginKeep = callable<[name: string, keep: boolean], Result>("set_plugin_keep");
 const setArtVersion = callable<[version: number], void>("set_art_version");
 export const getGame = callable<[titleId: string], GameInfo | null>("get_game");
@@ -234,8 +303,7 @@ export const setAddon = callable<[titleId: string, label: string, on: boolean], 
 export const findAddons = callable<[titleId: string], Result>("find_addons");
 export const setPresentMode = callable<[titleId: string, mode: string], Result>("set_present_mode");
 export const setVblank = callable<[titleId: string, rate: string], Result>("set_vblank");
-export const setUpscaler = callable<[titleId: string, upscaler: string], Result>("set_upscaler");
-// GTA VI graphics settings (David Mora Sanchez's engine).
+// PPSA38500 graphics settings (David Mora Sanchez's engine).
 export interface GfxDef {
   id: string;
   group: string;
@@ -272,21 +340,37 @@ export const getGraphics = callable<[titleId: string], Graphics | null>("get_gra
 export const setGraphicsValue = callable<[titleId: string, key: string | null, value: boolean | number | null], Result>(
   "set_graphics_value",
 );
-// key null: every KYTY_POSTFX_ line of the game (Reset); value null or neutral: no line.
+// key null: every KYTY_POSTFX_ line of the game (Reset); value null: no line; a neutral one only over an env file's value.
 export const setPostfx = callable<[titleId: string, key: string | null, value: number | null], Result>("set_postfx");
 // "default": off (no line); "50", "100", "150": on at that level.
-export const setUpscalerSharpness = callable<[titleId: string, sharpness: string], Result>("set_upscaler_sharpness");
-export const setUpscaleOutput = callable<[titleId: string, output: string], Result>("set_upscale_output");
+// The image pipeline's rows (imagepipeline.tsx): Kyty's plan file for the game (null before its first start with it),
+// the menu file's values of the rows' keys, the ones the env file pins (env_sets) or starts with (env_starts), and what a
+// start without a line in the menu file uses (defaults).
+// note: a code on a usable option (untested: the profile was not checked on this title ID), note_text its words.
+export type PlanOption = { value: string; ok: boolean; reason: string; hint: string; note?: string; note_text?: string; mib: number | null; when: string };
+export type PlanRow = { key: string; visible: boolean; when: string; selected: string | null; reason: string; options: PlanOption[] };
+// A choice that did not run as asked (G47): the row, what was asked, what runs, why; "start" from the launch wrapper,
+// "kyty" from the emulator; text is Kyty's own sentence for it; waits: it ended by itself (missing in an older plan file).
+export type PlanFallback = { row: string; asked: string; running: string; why: string; source: string; text: string; waits?: boolean };
+export type ImagePlan = { schema: string; title: string; status: string; memory: { line: string; budget_mib?: number | null }; rows: PlanRow[]; fallbacks?: PlanFallback[] };
+// title_rates: the refresh rates the game can get (Hz): one, or 60 and 120 where it may have a 120 Hz mode.
+export type ImagePlanInfo = { plan: ImagePlan | null; values: Record<string, string>; env_sets: Record<string, string>; env_starts?: Record<string, string>; defaults: Record<string, string>; stale?: boolean; title_rates: number[] };
+export const getImagePlan = callable<[titleId: string], ImagePlanInfo>("get_image_plan");
+export const setImageOption = callable<[titleId: string, key: string, value: string], Result>("set_image_option");
 export const setUpscalePreset = callable<[titleId: string, preset: string], Result>("set_upscale_preset");
-// "default" (no line: the title default), "game", "scale:<percent>" or "fixed:<height>"; refused while a game runs.
+// "default" (no line: the title default), "game", "scale:<percent>" or "fixed:<height>", Saros also with ",min:<height>"
+// (the Lowest row); refused while a game runs.
 export const setRenderResolution = callable<[titleId: string, value: string], Result>("set_render_resolution");
 export const setShortcutGames = callable<[shortcuts: { path: string; appid: number }[]], Result>("set_shortcut_games");
-export const setFlipRate = callable<[titleId: string, rate: string], Result>("set_flip_rate");
-export const setNativeRt = callable<[titleId: string, on: boolean], Result>("set_native_rt");
 export const setGameHdr = callable<[titleId: string, mode: string], Result>("set_game_hdr");
 export const setVblankDefault = callable<[rate: string], Result>("set_vblank_default");
 export const setAudio = callable<[titleId: string, mode: string], Result>("set_audio");
 export const setAudioDefault = callable<[mode: string], Result>("set_audio_default");
+export const setLanguage = callable<[titleId: string, code: string], Result>("set_language");
+export const setKytyLink = callable<[on: boolean], Result>("set_kytylink");
+export const setVr = callable<[titleId: string, mode: string], Result>("set_vr");
+export const findHeadset = callable<[titleId: string], Result & { uses?: boolean }>("find_headset");
+export const setLanguageDefault = callable<[code: string], Result>("set_language_default");
 export const getPatches = callable<[titleId: string, again: boolean], Patches>("get_patches");
 // With no name and `on` false: all of them off.
 export interface Flags {
@@ -295,6 +379,10 @@ export interface Flags {
   game?: Record<string, string>;
   title_defaults?: Record<string, string>;
   supports?: Record<string, boolean>;
+  // What the connected screen can do, for rows that need it; null: not known.
+  screen?: Record<string, boolean | null>;
+  // The page for every game: the title IDs each title gate of "supports" acts on (main.py FLAG_TITLES), for "Applies to".
+  flag_titles?: Record<string, string[]>;
   // HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt): the shader sets ("tiers") it leaves out, those written for
   // another d3d12core.dll than the HLX prefix's ("stale"), and whether the wrapper in use knows the list.
   hlx_skip?: { supported: boolean; exists: boolean; tiers: number[]; stale: number[]; d3d12core: number };
@@ -310,7 +398,13 @@ export interface PadProfile {
   values: Record<string, string>;
   mappings: number;
 }
-export const getControllers = callable<[], { profiles: PadProfile[]; game_running: boolean }>("get_controllers");
+export interface PadProfiles {
+  profiles: PadProfile[];
+  game_running: boolean;
+  // The Kyty in use has the light brightness, the stick dead zone and the triggers' start and end.
+  shaping: boolean;
+}
+export const getControllers = callable<[], PadProfiles>("get_controllers");
 export const setController = callable<[kind: string, key: string, value: string | null], Result>("set_controller");
 // A game's mappings by kind: its own lines, the every-game lines and the shipped ones (title-defaults) under them.
 export interface GamePad {
@@ -327,6 +421,8 @@ export interface GamePads {
   game_running: boolean;
   // The Kyty in use reads strengths per game.
   game_strengths: boolean;
+  // As in PadProfiles.
+  shaping: boolean;
 }
 export const getGameControllers = callable<[titleId: string], GamePads | null>(
   "get_game_controllers",

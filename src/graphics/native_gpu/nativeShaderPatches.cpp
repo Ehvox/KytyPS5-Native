@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "graphics/native_gpu/nativeShaderPatches.h"
 
+#include "common/onceTable.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeSampleAdjust.h"
 #include "graphics/native_gpu/shaderNativePatcher.h"
 #include "graphics/native_gpu/shaderScan.h"
+#include "graphics/picture/facts/codeHash.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
@@ -19,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -36,18 +40,6 @@ namespace {
 struct ShaderArena {
 	uint64_t base = 0, size = 0, used = 0;
 };
-// The PS5's sample and gather opcodes with the adjustment flag (ImageOps.cpp, the _a entries): image_sample_*_a
-// 0xa0-0xbe and image_gather4_*_a 0xc0-0xde, each its ordinary gfx10 opcode (0x20-0x5e) with bit 7 set. (huntyh, #36)
-bool IsSampleAdjustOpcode(uint32_t op) {
-	static constexpr uint8_t kAdjust[] = {0xa0, 0xa1, 0xa5, 0xa6, 0xa8, 0xa9, 0xad, 0xae, 0xb0, 0xb1, 0xb5, 0xb6, 0xb8, 0xb9, 0xbd, 0xbe,
-	                                      0xc0, 0xc1, 0xc5, 0xc6, 0xc8, 0xc9, 0xcd, 0xce, 0xd0, 0xd1, 0xd5, 0xd6, 0xd8, 0xd9, 0xdd, 0xde};
-	for (const auto a: kAdjust) {
-		if (op == a) {
-			return true;
-		}
-	}
-	return false;
-}
 ShaderArena& Arena() {
 	static ShaderArena arena;
 	return arena;
@@ -81,31 +73,34 @@ void ArenaInit(GemBacking* gem) {
 	}
 	std::fprintf(stderr, "native shader: no arena for patched shaders, each gets its own mapping (%u)\n", refused);
 }
+std::mutex g_arena_mutex; // ShaderArena::used
+void ArenaOnce(GemBacking* gem) {
+	static std::once_flag once;
+	std::call_once(once, [gem] { ArenaInit(gem); });
+}
 // Patched copy -> the code hash of the title's shader it was made from (NativePatchedShaderHash). One original per
 // copy is enough: copies are shared only by originals with the same code.
 std::mutex                             g_original_mutex;
 std::unordered_map<uint64_t, uint64_t> g_original_hash;
-// FNV-1a 64 over the first 64 dwords at `code` (nativeUpscaler.cpp CodeHash64, nativePassCapture.cpp CodeHash): from
-// the copy already made of the shader where it is that long, else read past its end as those do; 0 when unreadable.
+// The hash of the shader at `code` (picture/facts/codeHash.h): from the copy already made of it where it is that long, else
+// read past its end; 0 when unreadable.
 uint64_t OriginalHash(uint64_t code, const std::vector<uint32_t>& original) {
-	uint32_t w[64] {};
-	if (original.size() >= 64) {
+	uint32_t w[Picture::Facts::kHashedWords] {};
+	if (original.size() >= std::size(w)) {
 		std::memcpy(w, original.data(), sizeof(w));
 	} else {
 		iovec local {w, sizeof(w)}, remote {reinterpret_cast<void*>(code), sizeof(w)};
 		if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof(w))) return 0;
 	}
-	uint64_t h = 0xcbf29ce484222325ull;
-	for (uint32_t x: w) h = (h ^ x) * 0x100000001b3ull;
-	return h;
+	return Picture::Facts::HashOfCode(w);
 }
 void NoteOriginal(uint64_t copy, uint64_t code, const std::vector<uint32_t>& original) {
 	std::lock_guard lock(g_original_mutex);
 	if (!g_original_hash.contains(copy)) g_original_hash.emplace(copy, OriginalHash(code, original));
 }
 
-// KYTY_NATIVE_GPU_POPS_SLEEP=<n> (off by default): the wait loop of a primitive-ordered pixel shader sleeps n instead
-// of 0 between two looks at the exiting wave ID.
+// KYTY_NATIVE_GPU_POPS_SLEEP=<n> (64 by default, 0 turns it off): the wait loop of a primitive-ordered pixel shader
+// sleeps n instead of 0 between two looks at the exiting wave ID.
 //   s_setreg_b32 hwreg(POPS_PACKER, 0, 3), ..     b9xx1019
 //   s_add_i32 .., exiting_wave_id               (first look)
 //   ..
@@ -113,13 +108,14 @@ void NoteOriginal(uint64_t copy, uint64_t code, const std::vector<uint32_t>& ori
 //   s_add_i32 .., exiting_wave_id, ..            SOP2 with source 0xef
 // A title's loop sleeps 0, so the waiting waves never leave their SIMD's queue; on the BC-250 a frame was seen to stop
 // with 185 waves in that loop and the older waves they wait for standing on ordinary instructions (Mesa's own loop
-// sleeps 0xffff on this generation "to let overlapped waves run"). The word is changed where the title put the shader
-// (same size, nothing moves), through /proc/self/mem so a read-only page is an error and not a fault. Pixel shaders
-// only. Returns the number of loops changed.
+// sleeps 0xffff on this generation "to let overlapped waves run"). A workaround: which PS5 setting lets a sleep of 0 work
+// there is not known. The word is changed where the title put the shader (same size, nothing moves), through
+// /proc/self/mem so a read-only page is an error and not a fault. Pixel shaders only. Returns the number of loops
+// changed.
 [[maybe_unused]] uint32_t LengthenPopsSleep(Shader* shader) {
 	static const uint32_t sleep = [] {
 		const char* v = std::getenv("KYTY_NATIVE_GPU_POPS_SLEEP");
-		const unsigned long n = v != nullptr ? std::strtoul(v, nullptr, 0) : 0;
+		const unsigned long n = v != nullptr && v[0] != '\0' ? std::strtoul(v, nullptr, 0) : 64;
 		return static_cast<uint32_t>(n > 0xffffu ? 0xffffu : n);
 	}();
 	if (sleep == 0 || shader == nullptr || shader->code == nullptr || (shader->shader_size & 3u) != 0 ||
@@ -146,6 +142,101 @@ void NoteOriginal(uint64_t copy, uint64_t code, const std::vector<uint32_t>& ori
 		done += ok ? 1u : 0u;
 	}
 	return done;
+}
+// KYTY_NATIVE_GPU_EMIT_STOP=1 (PPSA38500 01.002.001; off by default): a compute program of the title places new particles on the surface
+// of meshes. It works out every triangle of the mesh and only then asks whether the object has a place left; in a street full of wrecks
+// it made 4400 to 6900 points a frame for 58 to 96 places, 4.4 ms of GPU time. This entry in front of it asks first, with the same three
+// tables and the same sum (free places = first - last + capacity, against the object's cursor), and ends the wave when none is left:
+// what would have been written nowhere is not worked out. The cursor is read past the caches; one that is old only costs work.
+//   s_mov_b64 s[30:31], exec                 s[12:15] = capacities (+0x60)   s[16:19] = first/last (+0x80)
+//   s[20:23] = cursors (+0x110)              object = s6
+constexpr uint32_t kMeshEmitWriteEntry[] = {
+    0xbe9e047eu, 0xbe8c03ffu, 0x11111111u, 0xbe8d03ffu, 0x22222222u, 0xf4014386u, 0xfa000008u, 0xbf8cc07fu, 0xbf06800eu,
+    0xbf850019u, 0xf4080302u, 0xfa000060u, 0xf4080402u, 0xfa000080u, 0xf4080502u, 0xfa000110u, 0x936a8c06u, 0x7e020206u,
+    0xbefe0481u, 0xbf8cc07fu, 0xf4240608u, 0xd4000000u, 0xe0002000u, 0x80030201u, 0xe030e000u, 0x80050301u, 0xbf8c0070u,
+    0x7e340502u, 0x7e360503u, 0xbefe041eu, 0x81981918u, 0x81181a18u, 0xbf09181bu, 0xbf840001u, 0xbf810000u};
+// The first pass, which counts the points per object, stops too: the only reader of the count takes min(count, capacity - places in
+// use), so past the capacity the count changes nothing. The capacities are in a table of the CPU's that only the later program is given.
+// The translator writes the slot in front of the count: +0 the address of that table (0: unknown, all is counted), +8 whether the
+// writing pass stops (0: it runs as the title wrote it).
+constexpr uint32_t kMeshEmitCountEntry[] = {
+    0xbe9e047eu, 0xbe8c03ffu, 0x11111111u, 0xbe8d03ffu, 0x22222222u, 0xf4080502u, 0xfa000040u, 0xf4054386u, 0xfa000000u,
+    0x8f108206u, 0xbf8cc07fu, 0xbf12800eu, 0xbf85000cu, 0x7e020206u, 0xbefe0481u, 0xf4000447u, 0x20000000u, 0xe030e000u,
+    0x80050301u, 0xbf8c0070u, 0x7e360503u, 0xbefe041eu, 0xbf09111bu, 0xbf840001u, 0xbf810000u};
+struct MeshEmitKnown {
+	uint32_t hashed; // dwords of its code hashed
+	uint64_t hash;   // FNV-1a over them
+};
+constexpr MeshEmitKnown kMeshEmitWrite {1750, 0xa14f5fdc37447c82ull}, kMeshEmitCount {1000, 0xadec9a2c84557304ull},
+    kMeshEmitPlaces {300, 0x405c45f2d973c383ull};
+bool PrepareMeshEmit(GemBacking* gem, Shader* shader, uint32_t* patched_size) {
+	if (static_cast<Prospero::ShaderBinaryType>(shader->type) != Prospero::ShaderBinaryType::kCs || shader->shader_size > 1024 * 1024) {
+		return false;
+	}
+	const uint32_t dwords = shader->shader_size / 4;
+	const auto*    src    = reinterpret_cast<const volatile uint32_t*>(shader->code);
+	if (dwords < 300 || src[0] != 0xbfa00003u) { // s_inst_prefetch 0x3
+		return false;
+	}
+	const auto is = [&](const MeshEmitKnown& k) {
+		if (dwords <= k.hashed) {
+			return false;
+		}
+		uint64_t hash = 14695981039346656037ull;
+		for (uint32_t i = 0; i < k.hashed; i++) {
+			hash = (hash ^ src[i]) * 1099511628211ull;
+		}
+		return hash == k.hash;
+	};
+	const bool write = is(kMeshEmitWrite), count = !write && is(kMeshEmitCount);
+	if (!write && !count) {
+		if (is(kMeshEmitPlaces)) {
+			MeshEmit().places.store(reinterpret_cast<uint64_t>(shader->code));
+			std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_EMIT_STOP: places handed out by %p\n", const_cast<const void*>(shader->code));
+		}
+		return false;
+	}
+	ArenaOnce(gem);
+	std::vector<uint32_t> code = write ? std::vector<uint32_t>(std::begin(kMeshEmitWriteEntry), std::end(kMeshEmitWriteEntry))
+	                                   : std::vector<uint32_t>(std::begin(kMeshEmitCountEntry), std::end(kMeshEmitCountEntry));
+	std::vector<uint32_t> original(dwords);
+	for (size_t i = 0; i < original.size(); ++i)
+		original[i] = src[i];
+	const size_t entry = code.size();
+	code.insert(code.end(), original.begin(), original.end());
+	static std::mutex mutex;
+	static uint64_t   copies[2] = {}; // one program, one copy
+	std::lock_guard   lock(mutex);
+	uint64_t&         copy = copies[write ? 0 : 1];
+	if (copy == 0) {
+		std::lock_guard arena_lock(g_arena_mutex);
+		ShaderArena&    arena = Arena();
+		const uint64_t  room  = ((code.size() * 4 + 4095) & ~uint64_t(4095)) + 4096; // the last page: the slot
+		if (arena.base == 0 || room > arena.size - arena.used) {
+			std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_EMIT_STOP: no arena, the program stays as it is\n");
+			return false;
+		}
+		copy = arena.base + arena.used;
+		arena.used += room;
+		if (MeshEmit().slot.load() == 0) {
+			MeshEmit().slot.store(copy + room - 4096); // zeros, as the arena is
+		}
+		const uint64_t slot = MeshEmit().slot.load();
+		for (size_t i = 0; i < entry; i++) {
+			code[i] = code[i] == 0x11111111u ? static_cast<uint32_t>(slot) : code[i] == 0x22222222u ? static_cast<uint32_t>(slot >> 32u) : code[i];
+		}
+		std::memcpy(reinterpret_cast<void*>(copy), code.data(), code.size() * 4);
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		if (count) {
+			MeshEmit().count.store(copy);
+		}
+	}
+	std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_EMIT_STOP: %s %p -> %p\n", write ? "write" : "count", const_cast<const void*>(shader->code),
+	             reinterpret_cast<void*>(copy));
+	NoteOriginal(copy, reinterpret_cast<uint64_t>(shader->code), original);
+	shader->code = reinterpret_cast<const void*>(copy);
+	if (patched_size) *patched_size = static_cast<uint32_t>(code.size() * 4);
+	return true;
 }
 } // namespace
 #endif
@@ -177,15 +268,29 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
 	static const bool align_inline = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '2'; }();
 	const bool integer_on = control && control[0] == '1';
+	static const SampleAdjustForms sample_forms = [] {
+		const char* v       = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST");
+		bool        unknown = false;
+		const auto  forms   = ParseSampleAdjust(v, &unknown);
+		if (unknown) std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_SAMPLE_ADJUST=%s is not 0, 1 or all: 1 is used\n", v);
+		if (std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT") != nullptr) {
+			std::fprintf(stderr, "native shader: KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT was renamed and is not read: its 1 is now "
+			                     "KYTY_NATIVE_GPU_SAMPLE_ADJUST=all\n");
+		}
+		return forms;
+	}();
 	if (primary != nullptr && primary[0] == '1') LengthenPopsSleep(shader);
-	if (!primary || primary[0] != '1' || (!integer_on && !align_on)) return true;
+	if (static const char* stop = std::getenv("KYTY_NATIVE_GPU_EMIT_STOP"); stop != nullptr && stop[0] == '1' && primary != nullptr && primary[0] == '1') {
+		if (auto* backing = Libs::LibKernel::Memory::GetGemBacking();
+		    backing != nullptr && shader != nullptr && shader->code != nullptr && PrepareMeshEmit(backing, shader, patched_size)) {
+			return true;
+		}
+	}
+	if (!primary || primary[0] != '1' || (!integer_on && !align_on && sample_forms == SampleAdjustForms::None)) return true;
 	auto* gem = Libs::LibKernel::Memory::GetGemBacking();
 	if (!gem || !shader || !shader->code || !shader->shader_size || (shader->shader_size & 3))
 		return true;
-	{
-		static std::once_flag arena_once;
-		std::call_once(arena_once, [gem] { ArenaInit(gem); });
-	}
+	ArenaOnce(gem);
 	// AGC shader_size includes the embedded constants and program trailer.
 	// Do not read beyond that declared blob when retaining a relocated copy.
 	const uint64_t original_bytes = shader->shader_size;
@@ -219,11 +324,8 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	for (uint32_t dw = 0; align_on && dw + 1 < original.size(); ++dw)
 		align_sites += scan.IsStart(dw) && IsAlignableBufferAtomic(original[dw], original[dw + 1]) ? 1u : 0u;
 	needs_scratch |= align_sites != 0;
-	// The sampling experiment below edits words by their original position: no moved code with it.
-	const char*    sample_env = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT");
-	const bool     move_ok    = align_inline && !(sample_env != nullptr && sample_env[0] == '1');
 	const uint32_t kinds      = (other_patch ? kNativePatchLowerings : 0u) |
-	                            (align_sites != 0 ? kNativePatchAtomicAlign | (move_ok ? kNativePatchAtomicInline : 0u) : 0u);
+	                            (align_sites != 0 ? kNativePatchAtomicAlign | (align_inline ? kNativePatchAtomicInline : 0u) : 0u);
 	{
 		static std::atomic<uint32_t> calls {0}, with_sites {0};
 		const uint32_t n = calls.fetch_add(1) + 1, m = with_sites.fetch_add(align_sites != 0 ? 1u : 0u) + (align_sites != 0 ? 1u : 0u);
@@ -232,28 +334,25 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 			             static_cast<unsigned>(shader->type), const_cast<const void*>(shader->code), static_cast<unsigned>(original_bytes),
 			             scan.decode_error ? "decode error" : "ok", scan.truncated ? " truncated" : "", scan.findings.size(), align_sites, m);
 	}
-    // Explicitly opt-in A/B experiment. The PS5's adjustment flag is not
-    // implemented by gfx1013's public ISA. Ordinary sampling preserves the
-    // operands and instruction length but is not a proven equivalent.
-    const char* sample_control = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT");
-    const bool sample_on = sample_control && sample_control[0]=='1';
-    std::vector<uint32_t> sample_sites;
-    if(sample_on) {
-        for(uint32_t dw=0;dw<original.size();++dw) {
-            if(!scan.IsStart(dw)) continue;
-            const uint32_t w=original[dw];
-            if((w>>26)!=0x3cu) continue;
-            const uint32_t op=((w>>18)&0x7fu)|((w&1u)<<7u);
-            // Every PS5 sample/gather opcode with the adjustment flag, not only 0xa0/0xa5: the gfx10 opcode with bit 7
-            // set, the low seven bits name the ordinary form (0xa8 image_sample_c_a -> 0x28). GT7 hung on the others.
-            if(IsSampleAdjustOpcode(op)) sample_sites.push_back(dw);
-        }
-    }
-    if (!needs_patch && sample_sites.empty() && align_sites == 0) return true;
+	// The sample opcodes with the adjustment flag first, on a copy: the other patches may move code. `original` stays the title's,
+	// for the hash the upscaler's passes are matched with.
+	std::vector<uint32_t> source       = original;
+	const uint32_t        sample_sites = RewriteSampleAdjust(source, sample_forms, [&](uint32_t dw) { return scan.IsStart(dw); });
+	if (!needs_patch && sample_sites == 0 && align_sites == 0) return true;
 
 	auto refuse = [&](const char* why) {
 		std::fprintf(stderr, "native shader: instruction patch refused for %p: %s\n",
 		             const_cast<const void*>(shader->code), why);
+		if (sample_sites != 0) {
+			// It runs as the title wrote it: named by its hash, each shader once.
+			const uint32_t hanging = CountHangingSamples(original, [&](uint32_t dw) { return scan.IsStart(dw); });
+			static Common::OnceTable<16> told;
+			if (const uint64_t hash = hanging != 0 ? OriginalHash(reinterpret_cast<uint64_t>(shader->code), original) : 0;
+			    hanging != 0 && told.Note(hash) == Common::OnceTable<16>::Seen::New) {
+				std::fprintf(stderr, "native shader: WARNING: shader %016llx keeps %u sample opcode(s) from 0xa8 up, which can hang the GPU (%s)\n",
+				             static_cast<unsigned long long>(hash), hanging, why);
+			}
+		}
 		// KYTY_NATIVE_GPU_DUMP_REFUSED=DIR (diagnostic): the refused shader's code as DIR/<address>-<type>.bin.
 		if (static const char* dir = std::getenv("KYTY_NATIVE_GPU_DUMP_REFUSED"); dir != nullptr && dir[0] != '\0') {
 			char path[512];
@@ -333,23 +432,15 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	std::lock_guard                  lock(mutex);
 	{
 		ShaderPatchResult patched;
-        if(kinds != 0) {
-            patched=PatchNativeInstructions(original,plan->original_count,kinds);
-        } else {
-            patched.code=original;
-        }
-        if(!patched.unsupported_sites && !patched.decode_error) {
-            for(uint32_t dw:sample_sites) {
-                // Integer/float lowerings keep original offsets. Verify the
-                // actual opcode at each site before changing its high bit.
-                if(patched.code[dw]!=original[dw]) continue;
-                patched.code[dw]&=~1u;
-                ++patched.patched_sites;
-            }
-            if(log_success && !sample_sites.empty())
-                std::fprintf(stderr,"NATIVE_SAMPLE_EXPERIMENT code=%p candidates=%zu\n",
-                  const_cast<const void*>(shader->code),sample_sites.size());
-        }
+		if (kinds != 0) {
+			patched = PatchNativeInstructions(source, plan->original_count, kinds);
+		} else {
+			patched.code = source;
+		}
+		patched.patched_sites += sample_sites;
+		if (log_success && sample_sites != 0)
+			std::fprintf(stderr, "native shader: %u sample opcode(s) with the adjustment flag rewritten, %p\n", sample_sites,
+			             const_cast<const void*>(shader->code));
 		if (patched.unsupported_sites || patched.decode_error)
 			return refuse("unsupported operand form, control flow or register allocation");
 		if (!patched.patched_sites ||
@@ -381,6 +472,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 		const uint64_t step = (bytes + 65535) & ~uint64_t(65535);
 		uint64_t address = 0;
 		bool     in_arena = false;
+		std::unique_lock arena_lock(g_arena_mutex);
 		if (ShaderArena& arena = Arena(); arena.base != 0 && bytes <= arena.size - arena.used) {
 			address    = arena.base + arena.used;
 			arena.used += bytes;

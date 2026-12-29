@@ -1,6 +1,8 @@
 #ifndef KERNEL_LONGWAIT_H_
 #define KERNEL_LONGWAIT_H_
 
+#include "common/dipRecorder.h"
+
 #include <pthread.h>
 
 #include <atomic>
@@ -9,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -30,7 +33,7 @@ inline bool WwatchEnvOn() {
 // when), in a bounded table another thread can read while the waiter is blocked; a deadlocked wait never reaches
 // LongWait's end-of-wait log. 1024 slots of 64 bytes, taken by a thread at its first wait and given back when it exits;
 // a thread that finds the table full is counted and not recorded. Waits nest (a condition wait's re-lock is its own
-// mutex_lock wait; the end restores the outer one). Off: one static load per wait.
+// mutex_lock wait; the end restores the outer one). Off: nothing (LongWait looks at one flag for both).
 struct WaitStateValue {
 	const char* kind   = nullptr;
 	const void* object = nullptr;
@@ -175,27 +178,30 @@ bool WaitStateMutexOwner(const void* guest_mutex, WaitStateMutex* out);
 // line a stall up with the frames it delays. Off (no clock read) when unset.
 // KYTY_LONG_WAITS_TRACE=<hex address>[,...]: every wait on those objects is logged whatever its length,
 // and so is every signal to them (NoteSignal), to see who wakes a waiter and when.
-// KYTY_LONG_WAITS_THREAD=<name>: that thread's waits are logged from 0.5 ms on.
+// KYTY_LONG_WAITS_THREAD=<name>[,<name>...]: those threads' waits are logged from 0.5 ms on (at most 8 names).
 // A logged wait on an object that was signaled while it waited names the last signaler.
 class LongWait {
 public:
 	using Describe = int (*)(const void* arg, char* text, size_t size);
 
-	LongWait(const char* kind, const void* object, const void* caller, uint64_t detail = 0)
-	    : m_kind(kind), m_object(object), m_caller(caller), m_detail(detail) {
-		if (Threshold() > 0.0) {
-			m_t0 = Now();
+	// Every lock and wait of the title comes through here. With all three switches off that is one load and one compare: the
+	// fields stay unset, and nothing reads them.
+	[[gnu::always_inline]] LongWait(const char* kind, const void* object, const void* caller, uint64_t detail = 0) {
+		if (Off()) [[likely]] {
+			m_on = false;
+		} else {
+			Begin(kind, object, caller, detail);
 		}
-		if (WaitState::On()) {
-			m_ws      = true;
-			m_ws_t0   = m_t0 != 0.0 ? m_t0 : WaitState::NowCoarse();
-			m_ws_prev = WaitState::Set({kind, object, caller, detail, m_ws_t0});
+	}
+	[[gnu::always_inline]] ~LongWait() {
+		if (m_on) [[unlikely]] {
+			End();
 		}
 	}
 	// The wait table's object once the call has resolved it (PthreadStaticObjects::CreateObject returns the same variable
 	// today; kept so the table follows the object the lock actually uses).
 	void SetWaitObject(const void* object) {
-		if (m_ws) {
+		if (m_on && m_ws) [[unlikely]] {
 			(void)WaitState::Set({m_kind, object, m_caller, m_detail, m_ws_t0});
 		}
 	}
@@ -203,11 +209,48 @@ public:
 	LongWait& operator=(const LongWait&) = delete;
 	// What the wait returned, described when it is logged (an event queue's events).
 	void SetDescribe(Describe describe, const void* arg) {
-		m_describe = describe;
-		m_arg      = arg;
+		if (m_on) [[unlikely]] {
+			m_describe = describe;
+			m_arg      = arg;
+		}
 	}
 	// A signal, broadcast, unlock or trigger on a traced object.
-	static void NoteSignal(const char* kind, const void* object, const void* caller, uint64_t detail = 0) {
+	[[gnu::always_inline]] static void NoteSignal(const char* kind, const void* object, const void* caller, uint64_t detail = 0) {
+		if (!Off()) [[unlikely]] {
+			Note(kind, object, caller, detail);
+		}
+	}
+
+private:
+	enum : uint8_t { kUnread, kOff, kOn };
+	static inline constinit std::atomic<uint8_t> s_state {kUnread}; // whether KYTY_LONG_WAITS, the W watch or KYTY_DIP_RECORDER is on, read at the first wait
+	static bool Off() { return s_state.load(std::memory_order_relaxed) == kOff; }
+	static bool Read() {
+		const bool on = Threshold() > 0.0 || WaitState::On() || Common::DipRecorder::On();
+		s_state.store(on ? kOn : kOff, std::memory_order_relaxed);
+		return on;
+	}
+	[[gnu::noinline, gnu::cold]] void Begin(const char* kind, const void* object, const void* caller, uint64_t detail) {
+		m_on = Read();
+		if (!m_on) {
+			return;
+		}
+		m_kind     = kind;
+		m_object   = object;
+		m_caller   = caller;
+		m_detail   = detail;
+		m_t0       = Threshold() > 0.0 ? Now() : 0.0;
+		m_dip      = Common::DipRecorder::On() ? Common::DipRecorder::Now() : 0;
+		m_describe = nullptr;
+		m_arg      = nullptr;
+		m_ws       = WaitState::On();
+		if (m_ws) {
+			m_ws_t0 = m_t0 != 0.0 ? m_t0 : WaitState::NowCoarse();
+			std::construct_at(&m_ws_prev, WaitState::Set({kind, object, caller, detail, m_ws_t0}));
+		}
+	}
+	[[gnu::noinline, gnu::cold]] static void Note(const char* kind, const void* object, const void* caller, uint64_t detail) {
+		Common::DipRecorder::Signal(object);
 		if (Threshold() <= 0.0) {
 			return;
 		}
@@ -227,10 +270,19 @@ public:
 		             static_cast<unsigned long long>(detail));
 	}
 
-	~LongWait() {
+	[[gnu::noinline, gnu::cold]] void End() {
 		if (m_ws) {
 			(void)WaitState::Set(m_ws_prev);
 		}
+#if defined(__linux__)
+		if (m_dip != 0) {
+			if (const uint64_t end = Common::DipRecorder::Now(); end - m_dip >= 1000000) {
+				Common::DipRecorder::AddEnd(Common::DipRecorder::Kind::GuestWait, m_dip, end, Common::DipRecorder::Name(m_kind),
+				                            reinterpret_cast<uintptr_t>(m_object),
+				                            Common::DipRecorder::Recorder::Instance().Signaler(m_object, end, end - m_dip));
+			}
+		}
+#endif
 		if (m_t0 == 0.0) {
 			return;
 		}
@@ -254,7 +306,6 @@ public:
 		             what[0] != '\0' ? " " : "", what);
 	}
 
-private:
 	struct Signal {
 		std::atomic<double> time {0.0};
 		const void*         object = nullptr;
@@ -276,8 +327,27 @@ private:
 		return table[(reinterpret_cast<uintptr_t>(object) >> 3u) % 4096u];
 	}
 	static bool WatchedThread(const char* name) {
-		static const char* watched = std::getenv("KYTY_LONG_WAITS_THREAD");
-		return watched != nullptr && std::strcmp(watched, name) == 0;
+		static const auto watched = [] {
+			struct List {
+				char names[8][32] {};
+				int  n = 0;
+			} list;
+			const char* v = std::getenv("KYTY_LONG_WAITS_THREAD");
+			for (const char* p = v; p != nullptr && *p != '\0' && list.n < 8;) {
+				const char*  end = std::strchr(p, ',');
+				const size_t len = end != nullptr ? static_cast<size_t>(end - p) : std::strlen(p);
+				if (len > 0 && len < 32) {
+					std::memcpy(list.names[list.n], p, len);
+					list.n++;
+				}
+				p = end != nullptr ? end + 1 : p + len;
+			}
+			return list;
+		}();
+		for (int i = 0; i < watched.n; i++) {
+			if (std::strcmp(watched.names[i], name) == 0) return true;
+		}
+		return false;
 	}
 	static bool Traced(const void* object) {
 		static const auto traced = [] {
@@ -313,16 +383,20 @@ private:
 		return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 	}
 
+	bool        m_on; // the fields below are set only when it is
+	bool        m_ws;
 	const char* m_kind;
 	const void* m_object;
 	const void* m_caller;
 	uint64_t    m_detail;
-	double      m_t0       = 0.0;
-	Describe    m_describe = nullptr;
-	const void* m_arg      = nullptr;
-	bool           m_ws    = false;
-	double         m_ws_t0 = 0.0;
-	WaitStateValue m_ws_prev;
+	double      m_t0;
+	uint64_t    m_dip; // KYTY_DIP_RECORDER: the wait's start, 0 while off
+	Describe    m_describe;
+	const void* m_arg;
+	double      m_ws_t0;
+	union {
+		WaitStateValue m_ws_prev;
+	};
 };
 
 } // namespace Libs::LibKernel

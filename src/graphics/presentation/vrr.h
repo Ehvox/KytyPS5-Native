@@ -14,9 +14,10 @@ namespace Libs::VideoOut::Vrr {
 // All in seconds.
 struct Timing {
 	double period     = 0; // one vblank of the output mode (1 / vblank frequency)
-	double min_frame  = 0; // the display's shortest frame (1 / its highest refresh); 0: not known
+	double min_frame  = 0; // the shortest time a picture stands on the display (1 / PictureHz); 0: not known
 	double min_vblank = 0; // the shortest gap between two vblanks
 	double max_hold   = 0; // the longest gap while a flip is pending (the display's lowest refresh)
+	double cap        = 0; // the shortest time between two flips that the player allows, where vblanks cannot say it (CAP_40); 0: none
 };
 
 // The PS5's VRR range is 48 to 120 Hz; two vblanks are at least a millisecond apart.
@@ -27,8 +28,8 @@ constexpr double MIN_VBLANK_GAP = 0.001;
 // a high rate (119 Hz or more) is only given to a title that asked for another output mode than the default one
 // (sceVideoOutConfigureOutput with the 119.88 Hz mode); every other title gets 60 vblanks a second, also on a 120 Hz
 // output. A title paced by vblanks that never asked for 120 Hz otherwise runs at twice its speed (Demon's Souls' intro
-// video). Configured rates below 119 are given as they are. `always`: KYTY_VBLANK_HIGH_RATE=always, the configured rate
-// for every title, as before.
+// video). Configured rates below 119 are given as they are. `always`: KYTY_VBLANK_HIGH_RATE=always with a rate set by
+// hand (HighRateAlwaysApplies), the configured rate for every title, as before.
 constexpr uint32_t HIGH_RATE_HZ    = 119;
 constexpr uint32_t DEFAULT_RATE_HZ = 60;
 
@@ -39,14 +40,58 @@ constexpr uint32_t OutputHz(uint32_t configured_hz, bool automatic, uint32_t dis
 	return !automatic ? configured_hz : (display_hz >= HIGH_RATE_HZ ? 120u : DEFAULT_RATE_HZ);
 }
 
+// Whether KYTY_VBLANK_HIGH_RATE=always applies: only to a rate set by hand. It keeps a title's pacing from before
+// the output rate followed the display, when that rate was 60 unless set; with the display's rate (automatic) a title
+// that never asked for 120 Hz would get 120 vblanks from a 120 Hz screen and flip twice as often (issue
+// bc250-emulators #11: PPSA38500, a title default, at 60 fps with its movement sped up on a 120 Hz TV).
+constexpr bool HighRateAlwaysApplies(bool always, bool automatic) {
+	return always && !automatic;
+}
+
 constexpr uint32_t TitleVblankHz(uint32_t configured_hz, bool title_asked, bool always) {
 	return configured_hz >= HIGH_RATE_HZ && !title_asked && !always ? DEFAULT_RATE_HZ : configured_hz;
 }
 
-inline Timing MakeTiming(uint32_t vblank_hz, uint32_t display_hz) {
+// How many vblanks of the fastest port one of a port at `own_hz` lasts. A headset's port runs at 120 beside the TV's 60.
+constexpr uint32_t TicksPerVblank(uint32_t fastest_hz, uint32_t own_hz) {
+	return own_hz != 0 && fastest_hz > own_hz ? (fastest_hz + own_hz / 2) / own_hz : 1;
+}
+
+// The player's cap of 40 frames a second (KYTY_FLIP_RATE=40), beside 0 to 2 that count vblanks. 25 ms are no whole number of a title's 60 vblanks, but
+// with VRR time holds a cap, and a screen of 120 Hz can show a picture for that long and another one computed for its second half.
+constexpr int    CAP_40       = 3;
+constexpr double CAP_40_FRAME = 1.0 / 40.0;
+constexpr bool   Takes40(bool vrr, uint32_t display_hz) {
+	return vrr && display_hz >= HIGH_RATE_HZ;
+}
+// The flip rate that stands for a cap: itself, or for CAP_40 none (0) where time holds it. Elsewhere the most frames in whole vblanks that are no more
+// than 40: every third of 120 (the title's 120 Hz mode, 40 a second), every second of 60 (30).
+constexpr int FlipRateOfCap(int cap, uint32_t vblank_hz, bool takes_40) {
+	if (cap != CAP_40) return cap;
+	if (takes_40 && vblank_hz < HIGH_RATE_HZ) return 0;
+	return vblank_hz <= 40 ? 0 : static_cast<int>((vblank_hz + 39) / 40) - 1;
+}
+
+// How many refreshes of the display a vblank of the title's lasts, at a fixed rate: 2 on a 120 Hz display at 60 vblanks a second. 1 where the one is no
+// multiple of the other (60 on 90 or 144 Hz) or the display is not known.
+constexpr int RefreshesPerVblank(uint32_t vblank_hz, double display_hz) {
+	const int    n   = vblank_hz != 0 ? static_cast<int>(display_hz / vblank_hz + 0.5) : 0;
+	const double off = static_cast<double>(n) * vblank_hz - display_hz;
+	return n >= 2 && off <= n && -off <= n ? n : 1; // (119 is 120)
+}
+
+// How many pictures a second gamescope lets through of a display's `display_hz`, with Steam's frame limit (`limit`, 0: none): its own arithmetic
+// (steamcompmgr.cpp, steamcompmgr_should_vblank_window, 3.17.0). Where the display follows the pictures (`varies`) the limit itself, unless that is within
+// 2 Hz of the display's rate; at a fixed rate one picture every so many whole refreshes, so 60 is 72 at 144 Hz.
+constexpr double PictureHz(uint32_t display_hz, uint32_t limit, bool varies) {
+	if (limit == 0 || limit >= display_hz || (varies && display_hz - limit < 2)) return display_hz;
+	return varies ? static_cast<double>(limit) : static_cast<double>(display_hz) / (display_hz / limit);
+}
+
+inline Timing MakeTiming(uint32_t vblank_hz, double display_hz) {
 	Timing t;
 	t.period     = 1.0 / static_cast<double>(vblank_hz);
-	t.min_frame  = display_hz != 0 ? 1.0 / static_cast<double>(display_hz) : 0.0;
+	t.min_frame  = display_hz > 0 ? 1.0 / display_hz : 0.0;
 	t.min_vblank = MIN_VBLANK_GAP;
 	t.max_hold   = 1.0 / MIN_REFRESH_HZ;
 	return t;
@@ -56,7 +101,7 @@ inline Timing MakeTiming(uint32_t vblank_hz, uint32_t display_hz) {
 // rate still holds (a flip every flip_rate + 1 vblank periods at most, so a title capped at 30 stays at
 // 30), and the display shows no frame shorter than its highest refresh allows.
 inline double FlipDue(double last_flip, int flip_rate, const Timing& t) {
-	return last_flip + std::max(static_cast<double>(flip_rate + 1) * t.period, t.min_frame);
+	return last_flip + std::max({static_cast<double>(flip_rate + 1) * t.period, t.min_frame, t.cap});
 }
 
 // When the vblank after one at `last_vblank` comes. With a flip ready to be shown at `flip_due` (a
@@ -75,11 +120,49 @@ inline double NextVblank(double last_vblank, double flip_due, bool flip_pending,
 // title that pegs the output to a fixed rate (sceVideoOutVrrPegToFixedRate) gets the fixed rate until
 // it unpegs.
 [[nodiscard]] bool Active();
+// gamescope has VRR in use on its display, whether flips are timed for it or not (KYTY_VRR=0, a title that pegs the output): its vblanks then follow
+// the pictures.
+[[nodiscard]] bool InUseOnDisplay();
+// KYTY_VRR_TELL_TITLE=1 (off; read once): whether the title is told of VRR at all. On a PS5 it is: bit 0x10 of the output status' flags with the range behind
+// them, bit 0x04 of the vblank status' flags, and an event when that changes. Titles read these to choose their own pacing.
+[[nodiscard]] bool TellsTitle();
+[[nodiscard]] bool TellsTitleFrom(const char* value); // the variable's; null: not set
+// Whether a title asking now is told that VRR is in use: with KYTY_VRR_TELL_TITLE=1 while flips can be timed for it (gamescope has it in use, or KYTY_VRR=1;
+// never with KYTY_VRR=0). Unlike Active() it does not end when the title pegs the output: a title that finds VRR gone does not unpeg any more, and would stay
+// at the fixed rate it only wanted for a while.
+[[nodiscard]] bool TitleSees();
+// The bits and the range. From the code of titles that read them and one reading of a console (48, 60, 60 on a 120 Hz TV at 59.94 Hz; Adam Franke, PS5 13.40,
+// AnyPS5 PR 7965); what a console gives in the 119.88 Hz mode is only known from the numbers a title compares with.
+constexpr uint64_t OUTPUT_FLAG_VRR = 0x10;
+constexpr uint8_t  VBLANK_FLAG_VRR = 0x04;
+struct TitleRange {
+	uint16_t min_hz = 0, max_hz = 0, output_hz = 0;
+	bool     operator==(const TitleRange&) const = default;
+};
+constexpr TitleRange RangeFor(bool sees, bool high_rate) {
+	const uint16_t hz = high_rate ? 120 : 60;
+	return sees ? TitleRange {static_cast<uint16_t>(MIN_REFRESH_HZ), hz, hz} : TitleRange {};
+}
 // The display's refresh rate as gamescope reports it (GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK), its
-// highest under VRR; 0 when not known.
+// highest under VRR; without gamescope the one the window system names for the window's display
+// (NoteWindowDisplayHz); 0 when neither is known.
 [[nodiscard]] uint32_t DisplayHz();
+// The pictures a second that reach it: DisplayHz, or less with a frame limit of Steam's (GAMESCOPE_FPS_LIMIT on the same root window). What is handed over
+// beyond that waits in line. For when pictures are shown; the title is told the display's own rate.
+[[nodiscard]] double   PictureHz();
+// A switch, read once: whether pictures are timed by what the display takes. KYTY_DISPLAY_PACE=0: as before that was known. Steam's frame limit counts for
+// nothing then, and at a fixed rate that is no multiple of the title's vblanks (60 on 90 or 144 Hz) the pictures of 2x go out at those vblanks and not at the
+// display's refreshes. A game without frame generation is timed the same either way, but for one that VRR shows faster than the limit.
+[[nodiscard]] bool     ByDisplay();
+[[nodiscard]] bool     ByDisplayFrom(const char* value); // the variable's; null: not set
+void                   NoteWindowDisplayHz(float hz); // any thread; 0: not known
+constexpr uint32_t     KnownHz(uint32_t gamescope_hz, float window_hz) {
+	return gamescope_hz != 0 ? gamescope_hz : window_hz > 0 ? static_cast<uint32_t>(window_hz + 0.5f) : 0; // (59.94: 60)
+}
 void                   SetPegged(bool pegged);
-// Starts reading gamescope's state, once (not with KYTY_VRR=0, or without X).
+// A headset's port is on: its vblanks come at a fixed rate whatever the title does, and the TV's in step with them.
+void                   SetHeadset(bool on);
+// Starts reading gamescope's state, once (not without X). With KYTY_VRR=0 too: the display's rate decides whether a title is offered the 120 Hz output.
 void Start();
 
 } // namespace Libs::VideoOut::Vrr

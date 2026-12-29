@@ -62,7 +62,8 @@ The Home menu runs `kyty-bench.sh menu record|replay`, which leaves a request, a
 `kytyps5-run.sh` starts again, finds the request and makes this start the benchmark's session: its own
 `XDG_DATA_HOME`, the Vice Suite loader preloaded, Kyty's frame trace on, its real-time threads off (they made loading
 stop the game). `kyty-bench.sh watch` measures next to the game and closes it when the route is done; `finish`
-collects the files and writes the report; then the game starts again as it was. No Steam, systemd or root needed.
+collects the files and writes the report; then the game starts again as it was (also after a crash in the benchmark,
+without Kyty's end screen: the results page says how the run ended). No Steam, systemd or root needed.
 
 The game is driven by **Vice Suite** (voidgrain), through ConnorHowell's KytyPS5 port, with a benchmark module added:
 see [`vice-suite/README.md`](vice-suite/README.md). Vice Suite is CC BY-NC-SA 4.0 (non-commercial), unlike the rest of

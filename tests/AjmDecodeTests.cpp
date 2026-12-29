@@ -1,10 +1,16 @@
+#include <sys/wait.h>
+#include <unistd.h>
 #include "libs/ajm.cpp"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <libatrac9.h>
 #include <opus.h>
 
+#include "AjmAacFixtures.inc"
 #include "AjmMp3Fixtures.inc"
 
 using namespace Libs::Audio::Ajm;
@@ -25,6 +31,7 @@ double Seconds(Clock::time_point start) {
 }
 
 constexpr uint32_t CODEC_MP3  = 0;
+constexpr uint32_t CODEC_AT9  = 1;
 constexpr uint32_t CODEC_OPUS = 24;
 
 struct DecodeResult {
@@ -42,7 +49,7 @@ struct Batch {
 
 	void Reset() { Check(AjmBatchInitialize(data.data(), data.size(), &info) == OK, "initialize batch"); }
 
-	void Start() { Check(AjmBatchStart(1, &info, 0, nullptr, &id) == OK, "start batch"); }
+	void Start() { Check(AjmBatchStart(1, &info, 60, nullptr, &id) == OK, "start batch"); }
 	void Wait() const { Check(AjmBatchWait(1, id, 0xffffffffu, nullptr) == OK, "wait for batch"); }
 	void Run() {
 		Start();
@@ -285,6 +292,50 @@ void Mp3MatchesPerFrameConversion(const uint8_t* data, size_t size, uint32_t cha
 	AjmInstanceDestroy(1, instance);
 }
 
+// An instance made after others are gone takes over an opened decoder: it starts as a new one does, whatever the last
+// stream was and however it ended.
+void ReusedDecodersStartAnew() {
+	const auto voice = EncodeOpus(1, OPUS_APPLICATION_VOIP, 16000, 960, 60, 21);
+	const auto music = EncodeOpus(1, OPUS_APPLICATION_AUDIO, 96000, 960, 60, 22);
+	for (const auto* stream: {&voice, &music, &music, &voice, &voice}) {
+		std::vector<uint8_t> expected;
+		ReferenceOpus        reference(1);
+		reference.Decode(*stream, 0, stream->size(), AjmSampleEncoding::Float, expected);
+		const auto           instance = CreateInstance(CODEC_OPUS, 1, AjmSampleEncoding::Float);
+		std::vector<uint8_t> actual;
+		AjmDecodeOpus(instance, *stream, 0, stream->size(), 4, actual);
+		Check(actual == expected, "a reused Opus decoder decodes as a new one");
+		// It goes after a broken packet.
+		std::vector<uint8_t> broken(stream->begin(), stream->begin() + static_cast<std::ptrdiff_t>(SkipPackets(*stream, 0, 1)));
+		for (size_t i = 3; i < broken.size(); i++) {
+			broken[i] = static_cast<uint8_t>(i * 37);
+		}
+		std::vector<uint8_t> pcm(2880 * 8);
+		DecodeResult         result {};
+		Batch                batch;
+		AjmBatchJobDecode(&batch.info, instance, broken.data(), broken.size(), pcm.data(), pcm.size(), &result);
+		batch.Run();
+		AjmInstanceDestroy(1, instance);
+	}
+	const struct {
+		const uint8_t* data;
+		size_t         size;
+		uint32_t       channels;
+	} mp3[] {{kAjmMp3Stereo48k, sizeof(kAjmMp3Stereo48k), 2}, {kAjmMp3Mono24k, sizeof(kAjmMp3Mono24k), 1}};
+	for (const int which: {0, 1, 1, 0}) {
+		const auto& stream = mp3[which];
+		// An instance that goes halfway through a frame.
+		const auto           cut = CreateInstance(CODEC_MP3, stream.channels, AjmSampleEncoding::S16);
+		std::vector<uint8_t> pcm(stream.size * 64);
+		DecodeResult         result {};
+		Batch                batch;
+		AjmBatchJobDecode(&batch.info, cut, stream.data, stream.size / 2 + 13, pcm.data(), pcm.size(), &result);
+		batch.Run();
+		AjmInstanceDestroy(1, cut);
+		Mp3MatchesPerFrameConversion(stream.data, stream.size, stream.channels, AjmSampleEncoding::S16);
+	}
+}
+
 void JobsRunWhenTheBatchStarts() {
 	const auto   stream   = EncodeOpus(2, OPUS_APPLICATION_AUDIO, 64000, 960, 2, 3);
 	const auto   instance = CreateInstance(CODEC_OPUS, 2, AjmSampleEncoding::S16);
@@ -382,6 +433,9 @@ std::vector<std::vector<uint8_t>> DecodeVoices(int workers, int in_flight, doubl
 			                  end - voice.offset, job.output.data(), job.output.size(), &job.result);
 			voice.offset = end;
 			more         = true;
+		}
+		if (!more) {
+			break; // (a batch without a job is refused)
 		}
 		const auto start = Clock::now();
 		next.batch->Start();
@@ -522,10 +576,347 @@ void BenchParallel() {
 	AjmSetWorkerCount(0);
 }
 
+// The same sounds again, cut short, resumed further than before, forked, and reset: byte for byte the reference, whether the
+// PCM comes from the sound memory (KYTY_SOUND_MEMORY) or not.
+void SoundMemoryMatches() {
+	for (uint32_t channels: {1u, 2u}) {
+		for (const int application: {OPUS_APPLICATION_VOIP, OPUS_APPLICATION_AUDIO}) {
+			const auto encoding = AjmSampleEncoding::Float;
+			const auto a        = EncodeOpus(channels, application, 48000, 960, 120, 100 + channels);
+			auto       fork     = EncodeOpus(channels, application, 48000, 960, 120, 200 + channels);
+			const auto half = SkipPackets(a, 0, 40);
+			std::vector<uint8_t> b(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(half)); // a's start, then another sound
+			b.insert(b.end(), fork.begin(), fork.end());
+			const auto run = [&](uint32_t instance, const std::vector<uint8_t>& stream, int first, int last, std::vector<uint8_t>& pcm) {
+				AjmDecodeOpus(instance, stream, SkipPackets(stream, 0, first), SkipPackets(stream, 0, last), 1, pcm);
+			};
+			const auto expect = [&](const std::vector<uint8_t>& stream, int packets) {
+				std::vector<uint8_t> pcm;
+				ReferenceOpus        reference(channels);
+				reference.Decode(stream, 0, SkipPackets(stream, 0, packets), encoding, pcm);
+				return pcm;
+			};
+			const auto whole_a = expect(a, 120), whole_b = expect(b, 160);
+			// played to 30; again to 70 (resumes the parked decoder); again to 120; two at once; the fork; a reset in the middle
+			for (const int stop: {30, 70, 120, 55}) {
+				const auto           instance = CreateInstance(CODEC_OPUS, channels, encoding);
+				std::vector<uint8_t> pcm;
+				run(instance, a, 0, stop, pcm);
+				AjmInstanceDestroy(1, instance);
+				Check(pcm == expect(a, stop), "sound memory: the same sound again");
+			}
+			const auto           one = CreateInstance(CODEC_OPUS, channels, encoding), two = CreateInstance(CODEC_OPUS, channels, encoding);
+			std::vector<uint8_t> pcm_one, pcm_two;
+			for (int i = 0; i < 120; i++) {
+				run(one, a, i, i + 1, pcm_one);
+				run(two, b, i, i + 1, pcm_two);
+			}
+			run(two, b, 120, 160, pcm_two);
+			Check(pcm_one == whole_a && pcm_two == whole_b, "sound memory: two at once, one leaving the other's path");
+			AjmSidebandResult cleared {};
+			Batch             clear;
+			AjmBatchJobClearContext(&clear.info, one, &cleared);
+			clear.Run();
+			std::vector<uint8_t> again;
+			run(one, b, 0, 160, again);
+			Check(again == whole_b, "sound memory: after a reset");
+			AjmInstanceDestroy(1, one);
+			AjmInstanceDestroy(1, two);
+		}
+	}
+	std::printf("sound memory: mode %d, %llu found, %llu differ\n", AjmSoundMemory::Mode(),
+	            static_cast<unsigned long long>(AjmSoundMemory::HitCount()), static_cast<unsigned long long>(AjmSoundMemory::DifferCount()));
+	Check(AjmSoundMemory::DifferCount() == 0, "sound memory: nothing differs");
+	Check(AjmSoundMemory::Mode() == 0 || AjmSoundMemory::HitCount() > 1000, "sound memory: used");
+}
+
+// patches/libatrac9-bounds.patch: a block whose numbers lead outside LibAtrac9's tables is an error, not a read or a
+// write past them. A mono 48 kHz block's first fields, most significant bit first.
+struct Atrac9Bits {
+	std::array<uint8_t, 512> data {};
+	uint32_t                 position = 0;
+
+	Atrac9Bits& Put(uint32_t value, uint32_t bits) {
+		while (bits-- != 0) {
+			data[position / 8] |= ((value >> bits) & 1u) << (7 - position % 8);
+			position++;
+		}
+		return *this;
+	}
+};
+
+uint32_t DecodeAtrac9Mono(const Atrac9Bits& bits) {
+	std::array<uint8_t, 4>   config {0xfe, 0x70, 0x1f, 0xe0}; // 48 kHz, mono, 256 bytes a frame
+	std::array<int16_t, 256> pcm {};
+	int                      used   = 0;
+	void*                    handle = Atrac9GetHandle();
+	Check(handle != nullptr && Atrac9InitDecoder(handle, config.data()) == 0, "ATRAC9 mono decoder");
+	const auto status = static_cast<uint32_t>(Atrac9Decode(handle, bits.data.data(), pcm.data(), &used, 0));
+	Atrac9ReleaseHandle(handle);
+	return status;
+}
+
+void Atrac9BlocksOutsideTheTables() {
+	constexpr uint32_t BAND_PARAMS_INVALID = 0x82000002, GRADIENT_END_OUTSIDE = 0x82100002;
+	// Band extension: the coded band count (3 more than its field) gives 12, 13, 20 and 21 coded units; the table has
+	// entries for 13 to 20.
+	const auto extended = [](uint32_t band) {
+		return DecodeAtrac9Mono(Atrac9Bits {}.Put(0, 2).Put(band, 4).Put(1, 1).Put(15, 4));
+	};
+	Check(extended(0) == BAND_PARAMS_INVALID, "band extension from 10 units is refused");
+	Check(extended(1) == BAND_PARAMS_INVALID, "band extension from 12 units is refused");
+	Check(extended(2) != BAND_PARAMS_INVALID, "band extension from 13 units is taken");
+	Check(extended(7) != BAND_PARAMS_INVALID, "band extension from 20 units is taken");
+	Check(extended(8) == BAND_PARAMS_INVALID, "band extension from 21 units is refused");
+	// Gradient: the end unit is one more than its field, and there are 31 gradient values.
+	const auto gradient = [](uint32_t end) {
+		return DecodeAtrac9Mono(Atrac9Bits {}.Put(0, 2).Put(15, 4).Put(0, 1).Put(0, 2).Put(0, 6).Put(end, 6));
+	};
+	Check(gradient(30) != GRADIENT_END_OUTSIDE, "a gradient up to unit 31 is taken");
+	Check(gradient(31) == GRADIENT_END_OUTSIDE, "a gradient up to unit 32 is refused");
+	Check(gradient(46) == GRADIENT_END_OUTSIDE, "a gradient up to unit 47 is refused");
+}
+
+// A title's ATRAC9 job says what ran out; with KYTY_AJM_AT9_ENDS=0 (read once, so in a process of its own) as before.
+void Atrac9JobsSayWhatRanOut() {
+	const auto job = [] {
+		constexpr std::array<uint8_t, 8> config {0xfe, 0x70, 0x1f, 0xe0}; // 48 kHz, mono, 256 bytes a frame
+		const auto                       instance = CreateInstance(CODEC_AT9, 1, AjmSampleEncoding::S16);
+		AjmSidebandResult                started {};
+		Batch                            batch;
+		AjmBatchJobInitialize(&batch.info, instance, config.data(), config.size(), &started);
+		batch.Run();
+		Check(started.result == OK, "initialize ATRAC9 instance");
+		const std::array<uint8_t, 5> input {};
+		std::array<uint8_t, 2>       output {};
+		DecodeResult                 result {};
+		batch.Reset();
+		AjmBatchJobDecode(&batch.info, instance, input.data(), input.size(), output.data(), output.size(), &result);
+		batch.Run();
+		Check(result.stream.size_consumed == 5 && result.stream.size_produced == 0, "ATRAC9 job with part of a frame");
+		Check(AjmInstanceDestroy(1, instance) == OK, "destroy ATRAC9 instance");
+		return result.result.result;
+	};
+	const pid_t child = fork();
+	if (child == 0) {
+		setenv("KYTY_AJM_AT9_ENDS", "0", 1);
+		_exit(job() == AJM_RESULT_PARTIAL_INPUT ? 0 : 1);
+	}
+	int status = -1;
+	Check(child > 0 && waitpid(child, &status, 0) == child && status == 0, "ATRAC9 job results turned off");
+	Check(job() == (AJM_RESULT_PARTIAL_INPUT | AJM_RESULT_NOT_ENOUGH_ROOM), "ATRAC9 job: input and room ran out");
+}
+
+// A raw AAC stream says its channels only in its packets: the decoder finds them whatever the title's limit is, also
+// when the first packet starts with a fill element (FFmpeg's encoder writes its name there).
+void RawAacLayoutIsTheStreams() {
+	for (const auto& stream: kAjmRawAac) {
+		for (const uint32_t limit: {stream.channels, 8u}) {
+			AjmAacDecoder                         decoder(limit, 48000, AjmSampleEncoding::S16,
+			                                              AJM_INSTANCE_FLAG_DEC_M4AAC_ENABLE_NONDELAY_OUTPUT);
+			const AjmDecM4aacInitializeParameters params {AJM_DEC_M4AAC_CONFIG_NUMBER_RAW, 3};
+			Check(decoder.Initialize(&params, sizeof(params)).result == OK, "initialize raw AAC");
+			std::vector<int16_t> pcm(1024 * 8);
+			size_t               at = 0;
+			for (const size_t size: stream.sizes) {
+				const auto result = decoder.Decode(stream.data + at, size, pcm.data(), pcm.size() * 2, false, nullptr);
+				Check(result.result == OK && result.input_consumed == size, "decode raw AAC");
+				Check(result.format.channel_num == stream.channels, "raw AAC channel count");
+				Check(result.output_written == 1024u * stream.channels * 2u, "raw AAC output size");
+				at += size;
+			}
+		}
+	}
+	// A packet nothing decodes does not settle the layout: the stream after it still plays.
+	const auto&                           stream = kAjmRawAac[std::size(kAjmRawAac) - 1];
+	AjmAacDecoder                         decoder(8, 48000, AjmSampleEncoding::S16,
+	                                              AJM_INSTANCE_FLAG_DEC_M4AAC_ENABLE_NONDELAY_OUTPUT);
+	const AjmDecM4aacInitializeParameters params {AJM_DEC_M4AAC_CONFIG_NUMBER_RAW, 3};
+	decoder.Initialize(&params, sizeof(params));
+	std::vector<int16_t> pcm(1024 * 8);
+	const uint8_t        damaged[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+	Check((decoder.Decode(damaged, sizeof(damaged), pcm.data(), pcm.size() * 2, false, nullptr).result &
+	       AJM_RESULT_CODEC_ERROR) != 0, "damaged raw AAC packet");
+	Check(decoder.Decode(stream.data, stream.sizes[0], pcm.data(), pcm.size() * 2, false, nullptr).result == OK,
+	      "raw AAC after a damaged packet");
+}
+
 } // namespace
 
+// Codecs are registered in a context, and what a console answers about it (PS5 13.590.001, AnyPS5's libSceAjm notes).
+void CodecsBelongToAContext() {
+	constexpr int registered = static_cast<int>(0x80930009u), unregistered = static_cast<int>(0x8093000Au), in_use = static_cast<int>(0x8093000Du);
+	uint32_t      a = 0, b = 0, id = 0;
+	Check(AjmInitialize(0, &a) == OK && AjmInitialize(0, &b) == OK && a != b && a != 0 && b != 0, "two contexts");
+	// An instance of a codec that is not registered is made, unlike on a console, also of one that cannot be registered.
+	for (const uint32_t codec: {CODEC_OPUS, 5u, 7u, 19u, 31u}) {
+		Check(AjmInstanceCreate(a, codec, 2, &id) == OK, "an instance of a codec that is not registered");
+		AjmInstanceDestroy(a, id);
+	}
+	for (const uint32_t codec: {32u, 0xffffffffu}) Check(AjmInstanceCreate(a, codec, 2, &id) == unregistered, "an instance of an id that is none is refused");
+	Check(AjmModuleRegister(a, CODEC_OPUS, 0) == OK && AjmModuleRegister(a, CODEC_OPUS, 0) == registered, "a codec is registered once");
+	Check(AjmModuleUnregister(b, CODEC_OPUS) == unregistered, "a codec is registered in its context only");
+	Check(AjmModuleRegister(b, CODEC_OPUS, 0) == OK, "and can be in another one");
+	Check(AjmInstanceCreate(a, CODEC_OPUS, 2, &id) == OK, "an instance of a registered codec");
+	Check(AjmModuleUnregister(a, CODEC_OPUS) == in_use && AjmModuleUnregister(b, CODEC_OPUS) == OK, "a live instance keeps its context's codec");
+	AjmInstanceDestroy(a, id);
+	Check(AjmModuleUnregister(a, CODEC_OPUS) == OK && AjmModuleUnregister(a, CODEC_OPUS) == unregistered, "a codec is unregistered once");
+	for (uint32_t codec = 0; codec < 40; codec++) {
+		const bool valid  = codec <= 4 || (codec >= 12 && codec <= 14) || (codec >= 22 && codec <= 24);
+		const int  result = AjmModuleRegister(a, codec, 0);
+		Check(valid ? result == OK || result == AJM_ERROR_CODEC_NOT_SUPPORTED : result == AJM_ERROR_INVALID_PARAMETER, "the codecs there are");
+	}
+	// One without a decoder here: the title gets its instance, and its jobs say that they failed.
+	Check(AjmInstanceCreate(a, 22, 2, &id) == OK, "an instance without a decoder");
+	AjmInstanceDestroy(a, id);
+	AjmFinalize(b);
+	Check(AjmModuleRegister(b, CODEC_OPUS, 0) == AJM_ERROR_INVALID_CONTEXT && AjmInstanceCreate(b, CODEC_OPUS, 2, &id) == AJM_ERROR_INVALID_CONTEXT &&
+	          AjmModuleUnregister(b, CODEC_OPUS) == AJM_ERROR_INVALID_CONTEXT,
+	      "a finalized context is none");
+	AjmFinalize(a);
+	// A batch has something in it; its priority is the title's business (FMOD passes 10).
+	Batch    batch;
+	uint32_t started = 77;
+	Check(AjmBatchStart(1, &batch.info, 60, nullptr, &started) == AJM_ERROR_INVALID_PARAMETER && AjmBatchStart(1, &batch.info, 0, nullptr, &started) == AJM_ERROR_INVALID_PARAMETER,
+	      "an empty batch is refused");
+	Check(started == 77, "a refused start leaves the batch id alone");
+	const auto           voice  = CreateInstance(CODEC_OPUS, 2, AjmSampleEncoding::S16);
+	const auto           stream = EncodeOpus(2, OPUS_APPLICATION_AUDIO, 64000, 960, 1, 5);
+	std::vector<uint8_t> pcm(960 * 4);
+	for (const int priority: {10, 20, 60, 100, -1, 0, 19, 101, std::numeric_limits<int>::max(), std::numeric_limits<int>::min()}) {
+		batch.Reset();
+		DecodeResult result {};
+		result.stream.size_produced = -1;
+		Check(AjmBatchJobDecode(&batch.info, voice, stream.data(), stream.size(), pcm.data(), pcm.size(), &result) == OK, "a job");
+		Check(AjmBatchStart(1, &batch.info, priority, nullptr, &started) == OK && AjmBatchWait(1, started, 0xffffffffu, nullptr) == OK, "a batch of any priority starts");
+		Check((result.result.result & ~AJM_RESULT_PARTIAL_INPUT) == 0 && result.stream.size_produced == static_cast<int>(pcm.size()), "and decodes");
+	}
+	AjmInstanceDestroy(1, voice);
+}
+
+// Codec 23 without the resampler: the samples in the instance's encoding, what ran out, a trimmed stream, and what is refused.
+void Pcm() {
+	constexpr int refused = AJM_RESULT_INVALID_PARAMETER | AJM_RESULT_FATAL;
+	const auto    start   = [](uint32_t instance, std::array<uint32_t, 3> words, size_t size = 12) {
+		AjmSidebandResult result {};
+		Batch             batch;
+		AjmBatchJobInitialize(&batch.info, instance, size != 0 ? words.data() : nullptr, size, &result);
+		batch.Run();
+		return result.result;
+	};
+	const auto decode = [](uint32_t instance, const void* input, size_t input_size, void* output, size_t output_size) {
+		DecodeResult result {};
+		Batch        batch;
+		AjmBatchJobDecode(&batch.info, instance, input, input_size, output, output_size, &result);
+		batch.Run();
+		return result;
+	};
+	constexpr int frames = 200;
+	for (const uint32_t channels: {1u, 2u, 8u}) {
+		std::vector<int16_t> in(frames * channels);
+		for (size_t i = 0; i < in.size(); i++) in[i] = static_cast<int16_t>(i * 331 - 32768);
+		in[1]               = 32767;
+		const int  in_frame = static_cast<int>(channels * 2);
+		for (const auto encoding: {AjmSampleEncoding::S16, AjmSampleEncoding::S32, AjmSampleEncoding::Float}) {
+			const int            out_frame = static_cast<int>(channels * AjmBytesPerSample(encoding));
+			const auto           instance  = CreateInstance(23, channels, encoding);
+			std::vector<uint8_t> out(static_cast<size_t>((frames + 1) * out_frame), 0x5a);
+			const auto           whole = [&](size_t at, size_t from, size_t samples) {
+				for (size_t i = 0; i < samples; i++) {
+					double got = 0;
+					if (encoding == AjmSampleEncoding::S16) {
+						int16_t v;
+						std::memcpy(&v, out.data() + (at + i) * 2, 2);
+						got = v;
+					} else if (encoding == AjmSampleEncoding::S32) {
+						int32_t v;
+						std::memcpy(&v, out.data() + (at + i) * 4, 4);
+						got = v / 65536.0;
+					} else {
+						float v;
+						std::memcpy(&v, out.data() + (at + i) * 4, 4);
+						got = v * 32768.0;
+					}
+					Check(got == in[from + i], "PCM sample");
+				}
+			};
+			auto r = decode(instance, in.data(), in.size() * 2, out.data(), out.size());
+			Check(r.result.result == AJM_RESULT_NOT_INITIALIZED && r.stream.size_consumed == 0 && r.stream.size_produced == 0, "PCM before an initialize");
+			Check(start(instance, {0, channels, 44100}) == OK, "initialize PCM");
+			struct {
+				AjmSidebandResult result;
+				AjmSidebandFormat format;
+			} info {};
+			Batch batch;
+			AjmBatchJobGetInfo(&batch.info, instance, &info);
+			batch.Run();
+			Check(info.result.result == OK && info.format.channel_num == channels && info.format.channel_mask == AjmChannelMask(channels) && info.format.sampling_frequency == 44100 &&
+			          info.format.sample_encoding == static_cast<uint32_t>(encoding),
+			      "PCM instance info");
+
+			r = decode(instance, in.data(), in.size() * 2, out.data(), out.size());
+			Check(r.result.result == AJM_RESULT_PARTIAL_INPUT && r.stream.size_consumed == frames * in_frame && r.stream.size_produced == frames * out_frame &&
+			          r.stream.total_decoded_samples == frames && r.frames.num_frames == 1,
+			      "PCM job with room to spare");
+			whole(0, 0, in.size());
+			Check(std::all_of(out.end() - out_frame, out.end(), [](uint8_t v) { return v == 0x5a; }), "PCM wrote past its samples");
+			r = decode(instance, in.data(), in.size() * 2, out.data(), static_cast<size_t>(frames * out_frame));
+			Check(r.result.result == (AJM_RESULT_PARTIAL_INPUT | AJM_RESULT_NOT_ENOUGH_ROOM) && r.stream.total_decoded_samples == 2 * frames, "PCM job that fits exactly");
+			// 50 frames and a byte of room, then the rest but for a byte: nothing lost, nothing taken twice.
+			r = decode(instance, in.data(), in.size() * 2, out.data(), static_cast<size_t>(50 * out_frame + 1));
+			Check(r.result.result == AJM_RESULT_NOT_ENOUGH_ROOM && r.stream.size_consumed == 50 * in_frame && r.stream.size_produced == 50 * out_frame, "PCM job with little room");
+			r = decode(instance, in.data() + 50 * channels, in.size() * 2 - static_cast<size_t>(50 * in_frame) - 1, out.data(), out.size());
+			Check(r.result.result == AJM_RESULT_PARTIAL_INPUT && r.stream.size_consumed == (frames - 51) * in_frame && r.stream.size_produced == (frames - 51) * out_frame,
+			      "PCM input that ends inside a frame");
+			whole(0, 50 * channels, (frames - 51) * channels);
+			r = decode(instance, nullptr, 0, out.data(), out.size());
+			Check(r.result.result == AJM_RESULT_PARTIAL_INPUT && r.stream.size_consumed == 0 && r.stream.size_produced == 0 && r.frames.num_frames == 0, "PCM job without input");
+
+			// A job for a single frame takes no less.
+			struct {
+				AjmSidebandResult result;
+				AjmSidebandStream stream;
+			} single {};
+			batch.Reset();
+			AjmBatchJobDecodeSingle(&batch.info, instance, in.data(), in.size() * 2, out.data(), out.size(), &single);
+			batch.Run();
+			Check(single.stream.size_consumed == frames * in_frame, "PCM job for a single frame");
+
+			// 10 samples skipped, 100 given, the rest taken without sound.
+			const AjmSidebandGaplessDecode trim {100, 10, 0};
+			AjmSidebandResult              set {};
+			batch.Reset();
+			AjmBatchJobSetGaplessDecode(&batch.info, instance, &trim, 1, &set);
+			batch.Run();
+			r = decode(instance, in.data(), in.size() * 2, out.data(), out.size());
+			Check(set.result == OK && r.stream.size_consumed == frames * in_frame && r.stream.size_produced == 100 * out_frame && r.stream.total_decoded_samples == 100, "trimmed PCM");
+			whole(0, 10 * channels, 100 * channels);
+			r = decode(instance, in.data(), in.size() * 2, out.data(), out.size());
+			Check(r.stream.size_consumed == frames * in_frame && r.stream.size_produced == 0, "PCM behind the end of a trimmed stream");
+
+			// What is refused leaves the instance uninitialized.
+			const std::array<uint32_t, 3> unknown[] {{1, channels, 48000}, {2, channels, 48000}, {0, 0, 48000}, {0, 9, 48000}, {0, channels, 0}};
+			for (const auto& words: unknown) {
+				Check(start(instance, words) == refused, "PCM parameters that are not known");
+			}
+			Check(start(instance, {0, channels, 48000}, 8) == refused && start(instance, {}, 0) == refused, "PCM parameters that are too short");
+			if (channels != 8) Check(start(instance, {0, channels + 1, 48000}) == (AJM_RESULT_TOO_MANY_CHANNELS | AJM_RESULT_FATAL), "more PCM channels than the instance has");
+			Check(decode(instance, in.data(), in.size() * 2, out.data(), out.size()).result.result == AJM_RESULT_NOT_INITIALIZED, "PCM after a refused initialize");
+			AjmInstanceDestroy(1, instance);
+		}
+	}
+	// An output encoding that is not known does not end the emulator: the jobs fail.
+	uint32_t instance = 0;
+	Check(AjmInstanceCreate(1, 23, 2 | (3u << 7u), &instance) == OK && start(instance, {0, 2, 48000}) == AJM_RESULT_INVALID_PARAMETER, "PCM in an unknown encoding");
+	AjmInstanceDestroy(1, instance);
+}
+
 int main(int argc, char** argv) {
+	uint32_t context = 0;
+	Check(AjmInitialize(0, &context) == OK && context == 1, "the first context"); // (the one the tests name)
+	for (const uint32_t codec: {0u, 1u, 2u, 23u, CODEC_OPUS}) Check(AjmModuleRegister(context, codec, 0) == OK, "register a codec");
 	AjmSetWorkerCount(0);
+	Atrac9JobsSayWhatRanOut(); // first: before any thread and any other ATRAC9 instance
 	for (uint32_t channels: {1u, 2u}) {
 		for (auto encoding: {AjmSampleEncoding::S16, AjmSampleEncoding::S32, AjmSampleEncoding::Float}) {
 			OpusMatchesPerFrameConversion(channels, encoding, OPUS_APPLICATION_VOIP, 16000, 960);
@@ -539,9 +930,15 @@ int main(int argc, char** argv) {
 		Mp3MatchesPerFrameConversion(kAjmMp3Stereo48k, sizeof(kAjmMp3Stereo48k), 2, encoding);
 		Mp3MatchesPerFrameConversion(kAjmMp3Mono24k, sizeof(kAjmMp3Mono24k), 1, encoding);
 	}
+	ReusedDecodersStartAnew();
+	SoundMemoryMatches();
 	JobsRunWhenTheBatchStarts();
 	ParallelBatchesMatchSequential();
 	InstanceIds();
+	CodecsBelongToAContext();
+	Pcm();
+	Atrac9BlocksOutsideTheTables();
+	RawAacLayoutIsTheStreams();
 	if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
 		// Guest threads run at the top clock too.
 		Common::Thread::RunAtTopClock("KYTY_UCLAMP");
