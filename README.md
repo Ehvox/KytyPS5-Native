@@ -1,5 +1,43 @@
 # KytyPS5-Native for the BC-250 (`bc250` branch)
 
+> [!NOTE]
+> **This fork adds a benchmark for Grand Theft Auto VI** (version 01.002.001) to MastaG's `bc250` branch, and nothing
+> else: Home menu > **Benchmark** records a drive once, then replays exactly that drive and measures it (frame times,
+> stutters, CPU, GPU, memory, disk), each run compared with the one before. See
+> [tools/kytyps5-native/bench](tools/kytyps5-native/bench/README.md). It uses Vice Suite (CC BY-NC-SA 4.0, credits
+> there). Everything else is MastaG's work, unchanged. Based on MastaG's `18d977c85` (2026-12-29).
+>
+> [![Benchmark results](tools/kytyps5-native/bench/screenshots/6-results-compared.jpg)](tools/kytyps5-native/bench/README.md#screenshots)
+>
+> What this fork changes, everything else is as in MastaG's `bc250` branch:
+>
+> ```
+> README.md                                  this note
+> src/graphics/
+> ├── native_gpu/nativeGpu.cmake             installs bench/ next to kytyps5-run.sh (so into the AppImage); the test
+> └── presentation/
+>     ├── gameMenu.cpp                       the Home menu's Benchmark page and the REC / REPLAY indicator
+>     ├── gameMenu.h
+>     └── systemOverlay.cpp                  draws the indicator
+> tests/BenchmarkMenuTests.cpp               new: the Benchmark page and its results
+> tools/kytyps5-native/
+> ├── kytyps5-run.sh                         starts the benchmark's session after the menu's restart
+> └── bench/                                 new
+>     ├── README.md                          how to use it
+>     ├── kyty-bench.sh                      the benchmark: menu request, session, measures, report
+>     ├── bench-report.py                    one run's report
+>     ├── bench-results.py                   the menu's Results page
+>     ├── watch-system.py                    GPU, CPU, memory, disk at 10 Hz during a run
+>     ├── watch-threads.py                   Kyty's threads (CPU time, waiting for a CPU) during a run
+>     ├── screenshots/                       for the README
+>     └── vice-suite/                        Vice Suite, CC BY-NC-SA 4.0
+>         ├── README.md                      credits, sha256, how to rebuild
+>         ├── LICENSE
+>         ├── vice_suite.elf                 built from vice-suite-bench.patch
+>         ├── libvs-kyty.so                  its loader
+>         └── vice-suite-bench.patch         the benchmark module, against ConnorHowell/vice-suite-kyty d90a586
+> ```
+
 PS5 games on the **AMD BC-250**, the board with the PS5's APU, under Linux. This is MastaG's fork of
 [Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native) with
 [dmorazasanchez's beta](https://github.com/dmorazasanchez/KytyPS5-Native-beta) (upscalers, frame generation) and
